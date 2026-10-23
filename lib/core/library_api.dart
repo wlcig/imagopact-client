@@ -1,0 +1,302 @@
+import '../models/collection.dart';
+import '../models/filter_condition.dart';
+import '../models/tag.dart';
+import 'api_client.dart';
+
+/// 标签 / 图集 / 主题 / 标签候选集（组织与配置类接口）。
+class LibraryApi {
+  const LibraryApi(this.client);
+
+  final ApiClient client;
+
+  // ---------------- 标签 ----------------
+
+  Future<List<TagCount>> tags({bool withCount = true}) async {
+    final data = await client.getData(
+      '/api/tags',
+      query: {'with_count': withCount},
+    );
+    final list = ((data as Map)['tags'] as List?) ?? const [];
+    return [
+      for (final raw in list)
+        TagCount.fromJson((raw as Map).cast<String, dynamic>()),
+    ];
+  }
+
+  /// 标签名（含中文）走 query 参数编码，不拼进 path。
+  ///
+  /// 返回整页（含 total），供标签图片浏览做上一页 / 下一页。
+  Future<TagImagePage> tagImages(
+    String tag, {
+    int limit = 60,
+    int offset = 0,
+  }) async {
+    final data = await client.getData(
+      '/api/tags/${Uri.encodeComponent(tag)}/images',
+      query: {'limit': limit, 'offset': offset},
+    );
+    return TagImagePage.fromJson((data as Map).cast<String, dynamic>());
+  }
+
+  Future<void> renameTag(String from, String to) =>
+      client.postData('/api/tags/rename', body: {'from': from, 'to': to});
+
+  /// 合并标签：后端字段名是 `sources` / `target`（源标签会被删除）。
+  Future<void> mergeTags(List<String> from, String to) =>
+      client.postData('/api/tags/merge', body: {'sources': from, 'target': to});
+
+  Future<void> deleteTag(String tag) =>
+      client.deleteData('/api/tags/${Uri.encodeComponent(tag)}');
+
+  Future<List<TagSuggestion>> tagSuggestions(
+    int imageId, {
+    int topK = 8,
+  }) async {
+    final data = await client.getData(
+      '/api/tags/suggestions',
+      query: {'image_id': imageId, 'top_k': topK},
+    );
+    final list = ((data as Map)['suggestions'] as List?) ?? const [];
+    return [
+      for (final raw in list)
+        TagSuggestion.fromJson((raw as Map).cast<String, dynamic>()),
+    ];
+  }
+
+  // ---------------- 图集 ----------------
+
+  Future<List<CollectionBrief>> collections({
+    String? q,
+    String? group,
+    bool? archived,
+    int limit = 60,
+    String? cursor,
+  }) async {
+    final data = await client.getData(
+      '/api/collections',
+      query: {
+        'limit': limit,
+        'q': ?q,
+        'group': ?group,
+        'archived': ?archived,
+        'cursor': ?cursor,
+      },
+    );
+    final list = ((data as Map)['items'] as List?) ?? const [];
+    return [
+      for (final raw in list)
+        CollectionBrief.fromJson((raw as Map).cast<String, dynamic>()),
+    ];
+  }
+
+  Future<CollectionDetail> collection(int id) async {
+    final data = await client.getData('/api/collections/$id');
+    return CollectionDetail.fromJson((data as Map).cast<String, dynamic>());
+  }
+
+  Future<CollectionDetail> createCollection({
+    required String name,
+    String type = 'manual',
+    FilterCondition? smartFilter,
+    List<int>? imageIds,
+  }) async {
+    final data = await client.postData(
+      '/api/collections',
+      body: {
+        'name': name,
+        'collection_type': type,
+        if (smartFilter != null) 'smart_filter': smartFilter.toJson(),
+        if (imageIds != null && imageIds.isNotEmpty) 'image_ids': imageIds,
+      },
+    );
+    return CollectionDetail.fromJson((data as Map).cast<String, dynamic>());
+  }
+
+  Future<void> patchCollection(
+    int id, {
+    String? name,
+    bool? pinned,
+    bool? archived,
+    String? group,
+    bool clearGroup = false,
+    int? coverImageId,
+    String? playMode,
+    int? playInterval,
+    int? sortOrder,
+  }) => client.patchData(
+    '/api/collections/$id',
+    body: {
+      'name': ?name,
+      'pinned': ?pinned,
+      'archived': ?archived,
+      if (clearGroup) 'group_name': null else 'group_name': ?group,
+      'cover_image_id': ?coverImageId,
+      'play_mode': ?playMode,
+      'play_interval': ?playInterval,
+      'sort_order': ?sortOrder,
+    },
+  );
+
+  Future<void> deleteCollection(int id) =>
+      client.deleteData('/api/collections/$id');
+
+  Future<void> recomputeCollection(int id) =>
+      client.postData('/api/collections/$id/recompute');
+
+  /// 成员 id 列表（加入顺序，分页）。
+  Future<CollectionPage> collectionImages(
+    int id, {
+    int limit = 200,
+    String? cursor,
+  }) async {
+    final data = await client.getData(
+      '/api/collections/$id/images',
+      query: {'limit': limit, 'cursor': ?cursor},
+    );
+    final map = (data as Map).cast<String, dynamic>();
+    return CollectionPage(
+      ids: [
+        for (final e in (map['ids'] as List?) ?? const []) (e as num).toInt(),
+      ],
+      cursor: map['cursor'] as String?,
+      total: (map['total'] as num?)?.toInt() ?? 0,
+      manifestVersion: (map['manifest_version'] as num?)?.toInt() ?? 0,
+    );
+  }
+
+  Future<void> addCollectionImages(int id, List<int> imageIds) =>
+      client.postData('/api/collections/$id/images', body: {'ids': imageIds});
+
+  Future<void> removeCollectionImage(int id, int imageId) =>
+      client.deleteData('/api/collections/$id/images/$imageId');
+
+  /// 智能图集被移除的成员（可撤销）。
+  Future<List<int>> collectionExclusions(int id) async {
+    final data = await client.getData('/api/collections/$id/exclusions');
+    final map = (data as Map).cast<String, dynamic>();
+    return [
+      for (final e in (map['ids'] as List?) ?? const []) (e as num).toInt(),
+    ];
+  }
+
+  Future<void> undoCollectionExclusion(int id, int imageId) =>
+      client.deleteData('/api/collections/$id/exclusions/$imageId');
+
+  // ---------------- 标签候选集 ----------------
+
+  Future<List<VocabularyItem>> vocabulary({bool? enabled}) async {
+    final data = await client.getData(
+      '/api/settings/tag-vocabulary',
+      query: {'enabled': ?enabled},
+    );
+    final list = ((data as Map)['items'] as List?) ?? const [];
+    return [
+      for (final raw in list)
+        VocabularyItem.fromJson((raw as Map).cast<String, dynamic>()),
+    ];
+  }
+
+  /// 新增标签候选 —— 也就是「新建标签」。
+  ///
+  /// 后端新增后按当前打标参数把候选**增量绑定**到全库合格图片
+  /// （v1.64 起毫秒到秒级，不再默认排全量重打），回执里 `tag_job` 说明去向。
+  ///
+  /// [embeddingText] 是参与 `{label}` 渲染的编码文本（v1.66）：
+  /// 不传 / 空 = 就用 [tag] 本身。
+  Future<TagCandidateCreated> addVocabulary(
+    String tag, {
+    String promptTemplate = '',
+    String embeddingText = '',
+  }) async {
+    final data = await client.postData(
+      '/api/settings/tag-vocabulary',
+      body: {
+        'tag': tag,
+        'prompt_template': promptTemplate,
+        'embedding_text': embeddingText,
+      },
+    );
+    final map = data is Map
+        ? data.cast<String, dynamic>()
+        : const <String, dynamic>{};
+    return TagCandidateCreated.fromJson(map);
+  }
+
+  /// 修改候选。[embeddingText] 传空串是**清除别名、回退展示名**（不是「不改」），
+  /// 所以这里用可空参数区分「不传」与「传空」。
+  Future<void> updateVocabulary(
+    int id, {
+    String? tag,
+    bool? enabled,
+    String? promptTemplate,
+    String? embeddingText,
+    int? sortOrder,
+  }) => client.patchData(
+    '/api/settings/tag-vocabulary/$id',
+    body: {
+      'tag': ?tag,
+      'enabled': ?enabled,
+      'prompt_template': ?promptTemplate,
+      'embedding_text': ?embeddingText,
+      'sort_order': ?sortOrder,
+    },
+  );
+
+  Future<void> deleteVocabulary(int id) =>
+      client.deleteData('/api/settings/tag-vocabulary/$id');
+
+  Future<void> reembedVocabulary() =>
+      client.postData('/api/settings/tag-vocabulary/reembed');
+
+  // ---------------- 主题 ----------------
+
+  Future<List<ColorTheme>> themes() async {
+    final data = await client.getData('/api/themes');
+    final list = ((data as Map)['themes'] as List?) ?? const [];
+    return [
+      for (final raw in list)
+        ColorTheme.fromJson((raw as Map).cast<String, dynamic>()),
+    ];
+  }
+
+  Future<void> createTheme({
+    required String name,
+    String type = 'fixed',
+    bool enabled = true,
+    List<String> categories = const [],
+    String? holidayName,
+    String? activeFrom,
+    String? activeTo,
+  }) => client.postData(
+    '/api/themes',
+    body: {
+      'name': name,
+      'theme_type': type,
+      'enabled': enabled,
+      if (categories.isNotEmpty) 'include': {'categories': categories},
+      'holiday_name': ?holidayName,
+      'active_from': ?activeFrom,
+      'active_to': ?activeTo,
+    },
+  );
+
+  Future<void> deleteTheme(int id) => client.deleteData('/api/themes/$id');
+
+  Future<void> patchTheme(int id, {String? name, bool? enabled}) => client
+      .patchData('/api/themes/$id', body: {'name': ?name, 'enabled': ?enabled});
+}
+
+/// 图集成员分页（比 `SuggestionPage` 多一个 `manifest_version`）。
+class CollectionPage {
+  const CollectionPage({
+    required this.ids,
+    this.cursor,
+    this.total = 0,
+    this.manifestVersion = 0,
+  });
+
+  final List<int> ids;
+  final String? cursor;
+  final int total;
+  final int manifestVersion;
+}

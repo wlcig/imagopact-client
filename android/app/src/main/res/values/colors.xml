@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 与 Flutter 侧 AppColors.background（#FBF7FF）一致：
+         原生启动窗口与 Flutter 首帧同色，冷启动时不再先闪一段白。 -->
+    <color name="launch_background">#FBF7FF</color>
+    <!-- 启动图标底色（Android 12+ 系统启动画面用） -->
+    <color name="launch_icon_background">#EDE4FB</color>
+</resources>

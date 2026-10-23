@@ -1,0 +1,375 @@
+import 'dart:convert';
+
+import '../models/filter_condition.dart';
+import '../models/image_brief.dart';
+import '../models/image_detail.dart';
+import 'api_client.dart';
+
+enum FeedbackType {
+  like('like'),
+  dislike('dislike');
+
+  const FeedbackType(this.wireValue);
+
+  final String wireValue;
+}
+
+/// 混合搜索的结果：ids + 融合信息（是否降级）。
+class HybridSearchResult {
+  const HybridSearchResult({
+    required this.ids,
+    this.cursor,
+    this.total = 0,
+    this.degraded = false,
+  });
+
+  final List<int> ids;
+  final String? cursor;
+  final int total;
+
+  /// 向量覆盖率不足时后端回退纯路径搜索。
+  final bool degraded;
+
+  factory HybridSearchResult.fromJson(Map<String, dynamic> json) =>
+      HybridSearchResult(
+        ids: [
+          for (final e in (json['ids'] as List?) ?? const [])
+            (e as num).toInt(),
+        ],
+        cursor: json['cursor'] as String?,
+        total: (json['total'] as num?)?.toInt() ?? 0,
+        degraded: json['degraded'] as bool? ?? false,
+      );
+}
+
+/// 路径搜索「文件夹模式」的一行（后端需求 6.1，v1.68 语义）。
+///
+/// v1.68 起 `mode=folders` 返回的是**目录层级**而不是每个命中目录各一行：
+/// 从根开始逐段扫描，第一次出现「单个目录段同时包含全部关键词」的那一级就是
+/// 返回行，该级之下更深的子目录合并统计、不再逐个列出。所以同一批图片
+/// 不会因为散在十几个子目录里而刷出十几行。
+///
+/// 用途仍是**下载前查重**（先看本地有没有这个图集、规模多大），
+/// v1.68 额外给了 `cover_image_id`，列表可以直接取缩略图当封面。
+class FolderHit {
+  const FolderHit({
+    required this.path,
+    required this.imageCount,
+    this.coverImageId = 0,
+  });
+
+  /// 命中层级的目录路径，反斜杠已由后端统一成 `/`。
+  final String path;
+
+  /// 该目录（**含更深层子目录**）下同时命中全部关键词的图片数（不含 `is_missing`）。
+  final int imageCount;
+
+  /// 封面图 id（v1.68）：该目录下按文件名升序的第一张有效图片。
+  ///
+  /// 老后端（< 1.68）不返回这个字段，此时为 0，界面退回文件夹图标。
+  final int coverImageId;
+
+  /// 末段目录名，卡片标题用。
+  String get name {
+    final segments = path.split('/')..removeWhere((s) => s.isEmpty);
+    return segments.isEmpty ? path : segments.last;
+  }
+
+  factory FolderHit.fromJson(Map<String, dynamic> json) => FolderHit(
+    path: '${json['path'] ?? ''}',
+    imageCount: (json['image_count'] as num?)?.toInt() ?? 0,
+    coverImageId: (json['cover_image_id'] as num?)?.toInt() ?? 0,
+  );
+}
+
+/// 文件夹模式的一页结果：`GET /api/search/path?mode=folders`。
+class FolderSearchPage {
+  const FolderSearchPage({
+    required this.folders,
+    required this.cursor,
+    required this.total,
+  });
+
+  final List<FolderHit> folders;
+
+  /// 下一页 offset；null = 末页。
+  final String? cursor;
+
+  /// 去重后的**目录层级**总数（不是图片总数，也不是命中子目录数）。
+  final int total;
+
+  factory FolderSearchPage.fromJson(Map<String, dynamic> json) =>
+      FolderSearchPage(
+        folders: [
+          for (final raw in (json['folders'] as List?) ?? const [])
+            FolderHit.fromJson((raw as Map).cast<String, dynamic>()),
+        ],
+        cursor: json['cursor'] == null ? null : '${json['cursor']}',
+        total: (json['total'] as num?)?.toInt() ?? 0,
+      );
+}
+
+/// 图片标签操作结果：是否真的删掉、是否写了抑制记录。
+class ImageTagDeleteResult {
+  const ImageTagDeleteResult({this.deleted = false, this.suppressed = false});
+
+  final bool deleted;
+  final bool suppressed;
+}
+
+/// 图片相关接口（出图 / 批量元数据 / 反馈 / 标签）。
+class GalleryApi {
+  const GalleryApi(this.client);
+
+  final ApiClient client;
+
+  /// 需要现场加载模型的接口（语义 / 混合 / 图搜图）用的超时。
+  ///
+  /// NAS 上 SigLIP 文本塔第一次推理要读权重进内存，冷启动可能要十几秒，
+  /// 之后才是正常耗时；给足 60 秒，避免首次搜索直接报「请求超时」。
+  static const modelTimeout = Duration(seconds: 60);
+
+  /// 图搜图上传：图片本身要传完，再等模型推理，比纯文本更宽。
+  static const uploadTimeout = Duration(seconds: 120);
+
+  /// 唯一出图接口，始终走推荐算法；只回 ids + cursor + total。
+  Future<SuggestionPage> suggestion({
+    required int count,
+    String? cursor,
+    List<String> orientations = const [],
+    String? deviceId,
+  }) async {
+    final include = orientations.isEmpty
+        ? null
+        : <String, dynamic>{'orientation': orientations};
+    final data = await client.getData(
+      '/api/images/suggestion',
+      query: {
+        'count': count,
+        if (cursor != null && cursor.isNotEmpty) 'cursor': cursor,
+        'include': ?include,
+        if (deviceId != null && deviceId.isNotEmpty) 'device_id': deviceId,
+      },
+    );
+    return SuggestionPage.fromJson(data as Map<String, dynamic>);
+  }
+
+  /// 批量精简元数据。后端按 id 升序返回且可能缺少已删除的 id，
+  /// 这里按请求顺序重排，保证推荐顺序不被打乱。
+  Future<List<ImageBrief>> batchBriefs(List<int> ids) async {
+    if (ids.isEmpty) return const [];
+    final data = await client.postData('/api/images/batch', body: {'ids': ids});
+    final items =
+        ((data as Map<String, dynamic>)['items'] as List?) ?? const [];
+    final byId = <int, ImageBrief>{};
+    for (final raw in items) {
+      final brief = ImageBrief.fromJson((raw as Map).cast<String, dynamic>());
+      byId[brief.id] = brief;
+    }
+    return [for (final id in ids) ?byId[id]];
+  }
+
+  /// 收藏 / 不喜欢（同一张图只有一条记录，写入即覆盖）。
+  Future<void> setFeedback(int imageId, FeedbackType type) => client.postData(
+    '/api/feedback',
+    body: {'image_id': imageId, 'type': type.wireValue},
+  );
+
+  Future<void> clearFeedback(int imageId) =>
+      client.deleteData('/api/feedback/$imageId');
+
+  /// 图片详情（元数据、色彩、标签、GPS）。
+  Future<ImageDetail> detail(int imageId) async {
+    final data = await client.getData('/api/images/$imageId');
+    return ImageDetail.fromJson((data as Map).cast<String, dynamic>());
+  }
+
+  // ---------------- 图片标签 ----------------
+
+  /// 图片当前标签 + 被抑制的自动标签（`GET /api/images/:id/tags`）。
+  Future<ImageTagsResult> imageTags(int imageId) async {
+    final data = await client.getData('/api/images/$imageId/tags');
+    return ImageTagsResult.fromJson((data as Map).cast<String, dynamic>());
+  }
+
+  /// 手动添加标签（来源记为 manual，不受抑制影响）；返回真正新增的条数。
+  Future<int> addImageTags(int imageId, List<String> tags) async {
+    if (tags.isEmpty) return 0;
+    final data = await client.postData(
+      '/api/images/$imageId/tags',
+      body: {'tags': tags},
+    );
+    return ((data as Map)['added'] as num?)?.toInt() ?? 0;
+  }
+
+  /// 删除标签：删自动标签会写入抑制记录（不会自动回来），可用 [restoreImageTag] 撤销。
+  Future<ImageTagDeleteResult> removeImageTag(int imageId, String tag) async {
+    final data = await client.deleteData(
+      '/api/images/$imageId/tags/${Uri.encodeComponent(tag)}',
+    );
+    final map = (data as Map).cast<String, dynamic>();
+    return ImageTagDeleteResult(
+      deleted: map['deleted'] as bool? ?? false,
+      suppressed: map['suppressed'] as bool? ?? false,
+    );
+  }
+
+  /// 撤销「删除自动标签」的抑制记录。
+  Future<void> restoreImageTag(int imageId, String tag) => client.postData(
+    '/api/images/$imageId/tags/${Uri.encodeComponent(tag)}/restore',
+  );
+
+  /// 图搜图（以库内图片为基准）：`POST /api/search/image` + `{"image_id":…}`。
+  /// 结果按相似度降序且不含查询图自身；该图没有向量时后端回 409。
+  Future<SuggestionPage> searchByImageId(
+    int imageId, {
+    int limit = 48,
+    String? cursor,
+  }) async {
+    final data = await client.postData(
+      '/api/search/image',
+      body: {
+        'image_id': imageId,
+        'limit': limit,
+        if (cursor != null && cursor.isNotEmpty) 'cursor': cursor,
+      },
+      overrideTimeout: modelTimeout,
+    );
+    return SuggestionPage.fromJson((data as Map).cast<String, dynamic>());
+  }
+
+  /// 图搜图（上传图片）：`multipart/form-data`，字段名 `file`。
+  Future<SuggestionPage> searchByUpload(
+    List<int> bytes,
+    String filename, {
+    int limit = 48,
+    String? cursor,
+    FilterCondition? include,
+  }) async {
+    final data = await client.postImage(
+      '/api/search/image',
+      bytes: bytes,
+      filename: filename,
+      uploadTimeout: uploadTimeout,
+      fields: {
+        'limit': '$limit',
+        if (cursor != null && cursor.isNotEmpty) 'cursor': cursor,
+        if (include != null && !include.isEmpty)
+          'include': jsonEncode(include.toJson()),
+      },
+    );
+    return SuggestionPage.fromJson((data as Map).cast<String, dynamic>());
+  }
+
+  // ---------------- 全部图片（顺序浏览） ----------------
+
+  static const Map<String, String> sortLabels = {
+    'id_desc': '最新入库',
+    'id_asc': '最早入库',
+    'created_desc': '新增时间',
+    'updated_desc': '更新时间',
+  };
+
+  /// 全量图片列表：与出图解耦的顺序浏览，`sort` 默认 `id_desc`。
+  Future<SuggestionPage> images({
+    int limit = 60,
+    String? cursor,
+    String sort = 'id_desc',
+    FilterCondition? include,
+    FilterCondition? exclude,
+  }) async {
+    final data = await client.getData(
+      '/api/images',
+      query: {
+        'limit': limit,
+        'sort': sort,
+        if (cursor != null && cursor.isNotEmpty) 'cursor': cursor,
+        if (include != null && !include.isEmpty) 'include': include.toJson(),
+        if (exclude != null && !exclude.isEmpty) 'exclude': exclude.toJson(),
+      },
+    );
+    return SuggestionPage.fromJson((data as Map).cast<String, dynamic>());
+  }
+
+  // ---------------- 搜索三路 ----------------
+
+  /// 路径模糊搜索（pg_trgm，文件名 / 路径片段）。
+  ///
+  /// `mode=images`（默认）：逐 token **OR** 召回，命中越多排序越前。
+  Future<SuggestionPage> searchPath(
+    String query, {
+    int limit = 48,
+    String? cursor,
+    FilterCondition? include,
+  }) async {
+    final data = await client.getData(
+      '/api/search/path',
+      query: {
+        'q': query,
+        'limit': limit,
+        'mode': 'images',
+        if (cursor != null && cursor.isNotEmpty) 'cursor': cursor,
+        if (include != null && !include.isEmpty) 'include': include.toJson(),
+      },
+    );
+    return SuggestionPage.fromJson((data as Map).cast<String, dynamic>());
+  }
+
+  /// 路径搜索的「文件夹模式」：逐 token **AND**，返回同时命中全部关键词的文件夹。
+  ///
+  /// 与 [searchPath] 的 OR 召回是两套语义，不能互相替代：
+  /// 判断「这个图集下过没有」必须全部关键词都命中，否则会冒出大量只沾一个词的目录。
+  /// `include / exclude` 在此模式下被后端忽略（文件夹没有宽高、方向等图片属性）。
+  Future<FolderSearchPage> searchFolders(
+    String query, {
+    int limit = 50,
+    String? cursor,
+  }) async {
+    final data = await client.getData(
+      '/api/search/path',
+      query: {
+        'q': query,
+        'limit': limit,
+        'mode': 'folders',
+        if (cursor != null && cursor.isNotEmpty) 'cursor': cursor,
+      },
+    );
+    return FolderSearchPage.fromJson((data as Map).cast<String, dynamic>());
+  }
+
+  /// 语义搜索（自然语言描述）。
+  Future<SuggestionPage> searchSemantic(
+    String query, {
+    int limit = 48,
+    String? cursor,
+  }) async {
+    final data = await client.postData(
+      '/api/search/semantic',
+      body: {
+        'query': query,
+        'limit': limit,
+        if (cursor != null && cursor.isNotEmpty) 'cursor': cursor,
+      },
+      overrideTimeout: modelTimeout,
+    );
+    return SuggestionPage.fromJson((data as Map).cast<String, dynamic>());
+  }
+
+  /// 混合搜索（路径 + 语义 RRF 融合）。
+  Future<HybridSearchResult> searchHybrid(
+    String query, {
+    int limit = 48,
+    String? cursor,
+  }) async {
+    final data = await client.postData(
+      '/api/search/hybrid',
+      body: {
+        'query': query,
+        'limit': limit,
+        if (cursor != null && cursor.isNotEmpty) 'cursor': cursor,
+      },
+      overrideTimeout: modelTimeout,
+    );
+    return HybridSearchResult.fromJson((data as Map).cast<String, dynamic>());
+  }
+}

@@ -1,0 +1,20 @@
+# 统一文本换行：仓库内一律存 LF，避免 Windows 协作者产生整文件差异
+* text=auto eol=lf
+
+# 明确二进制，防止被误判为文本而损坏
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.jar binary
+*.jks binary
+*.keystore binary
+*.p12 binary
+*.ttf binary
+*.otf binary
+*.zip binary
+
+# 批量文件变更时不在 diff 中展开
+pubspec.lock -diff linguist-generated

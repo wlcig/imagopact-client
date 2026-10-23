@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 原生启动页上的品牌标记：与 Flutter 启动页同款「淡紫圆角方块 + 相框」。
+     存在的意义：Flutter 首帧之前的几秒里，屏幕上有东西可看，而不是纯白。 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="96dp"
+    android:height="96dp"
+    android:viewportWidth="96"
+    android:viewportHeight="96">
+    <!-- 圆角方块底 -->
+    <path
+        android:fillColor="#EDE4FB"
+        android:pathData="M26,6 L70,6 A20,20 0 0 1 90,26 L90,70 A20,20 0 0 1 70,90 L26,90 A20,20 0 0 1 6,70 L6,26 A20,20 0 0 1 26,6 Z" />
+    <!-- 相框 -->
+    <path
+        android:fillColor="#9B7BD4"
+        android:pathData="M29,28 L67,28 A5,5 0 0 1 72,33 L72,63 A5,5 0 0 1 67,68 L29,68 A5,5 0 0 1 24,63 L24,33 A5,5 0 0 1 29,28 Z" />
+    <!-- 太阳 -->
+    <path
+        android:fillColor="#EDE4FB"
+        android:pathData="M60,40 m-5,0 a5,5 0 1,0 10,0 a5,5 0 1,0 -10,0" />
+    <!-- 山 -->
+    <path
+        android:fillColor="#EDE4FB"
+        android:pathData="M28,62 L40,46 L49,56 L57,49 L68,62 Z" />
+</vector>
