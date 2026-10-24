@@ -47,6 +47,26 @@ ImageProvider browseThumbImage({
   return ResizeImage(provider, width: px, allowUpscaling: false);
 }
 
+/// 浏览页**整屏展示**用的 provider：静图走缩略图，动图走原图。
+///
+/// 两个理由必须分开处理：
+/// 1. `/thumb` 对 GIF 只回**首帧静图**，用它当大图就永远不动——浏览窗口里
+///    看到的就是「一张不动的 GIF」；
+/// 2. 给动图套 [ResizeImage] 会让每一帧都缩一次，CPU 代价比省下的内存更贵，
+///    表现为抖帧 / 卡顿（与详情页 `isAnimated` 的处理口径一致）。
+ImageProvider browseDisplayImage({
+  required Uri thumbUri,
+  required Uri originalUri,
+  required bool isAnimated,
+  required Map<String, String> headers,
+  required BuildContext context,
+}) {
+  if (isAnimated) {
+    return NetworkImage(originalUri.toString(), headers: headers);
+  }
+  return browseThumbImage(uri: thumbUri, headers: headers, context: context);
+}
+
 /// 原图预览的解码长边上限。
 ///
 /// 详情页 / 缩放窗看的是「原图」，但原图像素往往远大于屏幕：24MP 是

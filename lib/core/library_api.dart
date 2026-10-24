@@ -164,8 +164,23 @@ class LibraryApi {
     );
   }
 
-  Future<void> addCollectionImages(int id, List<int> imageIds) =>
-      client.postData('/api/collections/$id/images', body: {'ids': imageIds});
+  /// 添加成员接口单次最多 200 个 id（openapi `addCollectionImagesRequest`）。
+  static const int addImagesLimit = 200;
+
+  /// 加入图集。id 超过 [addImagesLimit] 时按原顺序分片追加，
+  /// 避免「添加成员」里粘贴大批 id 时被后端 400 顶回来。
+  Future<void> addCollectionImages(int id, List<int> imageIds) async {
+    if (imageIds.isEmpty) return;
+    for (var start = 0; start < imageIds.length; start += addImagesLimit) {
+      final end = start + addImagesLimit < imageIds.length
+          ? start + addImagesLimit
+          : imageIds.length;
+      await client.postData(
+        '/api/collections/$id/images',
+        body: {'ids': imageIds.sublist(start, end)},
+      );
+    }
+  }
 
   Future<void> removeCollectionImage(int id, int imageId) =>
       client.deleteData('/api/collections/$id/images/$imageId');

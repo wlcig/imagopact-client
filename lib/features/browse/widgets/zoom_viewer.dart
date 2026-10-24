@@ -19,12 +19,17 @@ Future<void> showZoomViewer(
   required int imageId,
   required ApiClient client,
   int thumbSize = thumbFullSize,
+  bool isAnimated = false,
 }) {
   return showDialog<void>(
     context: context,
     barrierColor: Colors.black.withValues(alpha: 0.92),
-    builder: (_) =>
-        _ZoomViewer(imageId: imageId, client: client, thumbSize: thumbSize),
+    builder: (_) => _ZoomViewer(
+      imageId: imageId,
+      client: client,
+      thumbSize: thumbSize,
+      isAnimated: isAnimated,
+    ),
   );
 }
 
@@ -33,11 +38,15 @@ class _ZoomViewer extends StatefulWidget {
     required this.imageId,
     required this.client,
     required this.thumbSize,
+    required this.isAnimated,
   });
 
   final int imageId;
   final ApiClient client;
   final int thumbSize;
+
+  /// 动图：原图不夹解码尺寸，否则每一帧都会被缩一次（卡顿）。
+  final bool isAnimated;
 
   @override
   State<_ZoomViewer> createState() => _ZoomViewerState();
@@ -99,6 +108,25 @@ class _ZoomViewerState extends State<_ZoomViewer> {
     _transform.value = Matrix4.identity();
   }
 
+  /// 原图 provider（只建一次）。
+  ///
+  /// 静图把解码尺寸夹到 2560（24MP 原图按原尺寸是 92MB，一张就能把整个
+  /// 图片缓存冲空）；动图不夹——每帧都缩一次的 CPU 开销比省下的内存更贵，
+  /// 会明显掉帧。关闭窗口时按同一个对象从 imageCache 里踢掉。
+  ImageProvider _original(Map<String, String> headers) {
+    final cached = _originalProvider;
+    if (cached != null) return cached;
+    final uri = widget.client.fileUri(widget.imageId).toString();
+    final ImageProvider provider = widget.isAnimated
+        ? NetworkImage(uri, headers: headers)
+        : ResizeImage(
+            NetworkImage(uri, headers: headers),
+            width: kOriginalDecodeCap,
+          );
+    _originalProvider = provider;
+    return provider;
+  }
+
   @override
   Widget build(BuildContext context) {
     final size = MediaQuery.sizeOf(context);
@@ -148,18 +176,11 @@ class _ZoomViewerState extends State<_ZoomViewer> {
                                     const SizedBox.shrink(),
                               ),
                               // 原图：到了就盖上去，缩放时能看清细节。
-                              // 解码尺寸夹到 2560：24MP 原图按原尺寸是 92MB，
-                              // 一张就能把整个图片缓存冲空。
+                              // 静图把解码尺寸夹到 2560（24MP 原图按原尺寸是 92MB，
+                              // 一张就能把整个图片缓存冲空）；动图不夹——每帧都缩
+                              // 一次的 CPU 开销比省下的内存更贵，会明显掉帧。
                               Image(
-                                image: _originalProvider ??= ResizeImage(
-                                  NetworkImage(
-                                    widget.client
-                                        .fileUri(widget.imageId)
-                                        .toString(),
-                                    headers: headers,
-                                  ),
-                                  width: kOriginalDecodeCap,
-                                ),
+                                image: _original(headers),
                                 fit: BoxFit.contain,
                                 gaplessPlayback: true,
                                 errorBuilder: (context, error, stack) =>

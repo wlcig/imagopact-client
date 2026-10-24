@@ -154,19 +154,52 @@ class GalleryApi {
     return SuggestionPage.fromJson(data as Map<String, dynamic>);
   }
 
+  /// `/api/images/batch` 单次最多 200 个 id；超出会返回 400
+  /// `invalid_param`「一次最多查询 200 个 id」（openapi 里写作「最多 200 个」）。
+  static const int batchLimit = 200;
+
+  /// 分片并发度。图集动辄几千张（200 一片就是几十个请求），
+  /// 串行在 NAS 上会很慢；4 路足够快，又不至于把服务端连接池打满。
+  static const int _batchConcurrency = 4;
+
   /// 批量精简元数据。后端按 id 升序返回且可能缺少已删除的 id，
   /// 这里按请求顺序重排，保证推荐顺序不被打乱。
+  ///
+  /// id 数超过 [batchLimit] 时自动分片（超过 200 张的图集以前会整包 400，
+  /// 图集详情直接打不开）。
   Future<List<ImageBrief>> batchBriefs(List<int> ids) async {
     if (ids.isEmpty) return const [];
-    final data = await client.postData('/api/images/batch', body: {'ids': ids});
-    final items =
-        ((data as Map<String, dynamic>)['items'] as List?) ?? const [];
+    final chunks = <List<int>>[
+      for (var start = 0; start < ids.length; start += batchLimit)
+        ids.sublist(
+          start,
+          start + batchLimit < ids.length ? start + batchLimit : ids.length,
+        ),
+    ];
     final byId = <int, ImageBrief>{};
-    for (final raw in items) {
-      final brief = ImageBrief.fromJson((raw as Map).cast<String, dynamic>());
-      byId[brief.id] = brief;
+    for (var i = 0; i < chunks.length; i += _batchConcurrency) {
+      final group = chunks.skip(i).take(_batchConcurrency);
+      final results = await Future.wait(group.map(_batchOnce));
+      for (final briefs in results) {
+        for (final brief in briefs) {
+          byId[brief.id] = brief;
+        }
+      }
     }
     return [for (final id in ids) ?byId[id]];
+  }
+
+  Future<List<ImageBrief>> _batchOnce(List<int> chunk) async {
+    final data = await client.postData(
+      '/api/images/batch',
+      body: {'ids': chunk},
+    );
+    final items =
+        ((data as Map<String, dynamic>)['items'] as List?) ?? const [];
+    return [
+      for (final raw in items)
+        ImageBrief.fromJson((raw as Map).cast<String, dynamic>()),
+    ];
   }
 
   /// 收藏 / 不喜欢（同一张图只有一条记录，写入即覆盖）。

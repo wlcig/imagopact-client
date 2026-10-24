@@ -167,6 +167,66 @@ void main() {
     expect(chromeOpacity(), 1);
   });
 
+  // 锁定全屏：点按不再唤出界面；右侧锁图标亮 3 秒自动淡出、点画面再亮一次，
+  // 点图标本身才恢复普通浏览。
+  testWidgets('锁定全屏：锁图标贴在右侧中部，解锁后仍留在全屏', (tester) async {
+    final backend = FakeBackend(
+      pages: [
+        [1, 2],
+      ],
+    );
+    await tester.pumpWidget(_wrap(_clientFor(backend), _landscape));
+    await _settle(tester);
+
+    double chromeOpacity() =>
+        tester.widget<AnimatedOpacity>(find.byKey(chromeKey)).opacity;
+    double lockOpacity() =>
+        tester.widget<AnimatedOpacity>(find.byKey(lockBadgeKey)).opacity;
+
+    // 界面可见时锁图标就在：它是「进入锁定」的入口，不是只在锁定时才出现。
+    expect(chromeOpacity(), 1);
+    expect(lockOpacity(), 1);
+    expect(find.byTooltip('锁定全屏 · 点按不再唤出界面'), findsOneWidget);
+
+    // 位置回归：贴屏幕右侧、垂直居中——不是右上角的工具栏按钮。
+    final pageSize = tester.getSize(find.byType(BrowsePage));
+    final badge = tester.getCenter(find.byKey(lockBadgeKey));
+    expect(badge.dx, greaterThan(pageSize.width * 0.85));
+    expect((badge.dy - pageSize.height / 2).abs(), lessThan(pageSize.height * 0.08));
+
+    await tester.tap(find.byKey(lockBadgeKey));
+    await tester.pumpAndSettle();
+    expect(chromeOpacity(), 0);
+    expect(lockOpacity(), 1);
+    expect(find.byTooltip('解除锁定 · 留在全屏浏览'), findsOneWidget);
+
+    // 3 秒后自动淡出，不再挡画面。
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pumpAndSettle();
+    expect(lockOpacity(), 0);
+
+    // 锁定期间点画面：界面不出来，只把锁图标再亮一次。
+    await tester.tapAt(tester.getCenter(find.byType(PageView)));
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pumpAndSettle();
+    expect(chromeOpacity(), 0);
+    expect(lockOpacity(), 1);
+
+    // 点图标解锁：只解除限制，画面仍留在全屏浏览，界面不会自己弹出来。
+    await tester.tap(find.byKey(lockBadgeKey));
+    await tester.pumpAndSettle();
+    expect(chromeOpacity(), 0);
+    expect(lockOpacity(), 0);
+
+    // 解锁后回到普通浏览：点一下画面就能唤出界面与锁图标。
+    await tester.tapAt(tester.getCenter(find.byType(PageView)));
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pumpAndSettle();
+    expect(chromeOpacity(), 1);
+    expect(lockOpacity(), 1);
+    expect(find.byTooltip('锁定全屏 · 点按不再唤出界面'), findsOneWidget);
+  });
+
   // 回归：点按显示界面后自动换图必须暂停，点回沉浸后必须恢复
   //（曾因为 `_chromeVisible` 取到旧值而不排程，隐藏界面后永远不再轮播）。
   testWidgets('自动换图随界面显隐暂停 / 恢复', (tester) async {

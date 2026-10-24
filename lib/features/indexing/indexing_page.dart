@@ -561,9 +561,9 @@ class _IndexingPageState extends ConsumerState<IndexingPage>
         physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.fromLTRB(20, 12, 20, 40),
         children: [
-          _overviewCard(status),
+          _overviewCard(status, _jobs),
           const SizedBox(height: 18),
-          _phaseCard(status),
+          _phaseCard(status, _jobs),
           const SizedBox(height: 18),
           _processJobsCard(),
           const SizedBox(height: 18),
@@ -577,10 +577,13 @@ class _IndexingPageState extends ConsumerState<IndexingPage>
     );
   }
 
-  Widget _overviewCard(ScanStatus status) {
+  Widget _overviewCard(ScanStatus status, List<ScanJob> jobs) {
     final busy = status.busy;
     final cancelling = busy && _cancelling;
     final job = status.job;
+    // 任务结束后 status 的 job 就变 null 了，副标题退回任务历史里的最近一条，
+    // 免得「当前任务」卡片在刚跑完时什么任务都指不出来。
+    final latest = jobs.isEmpty ? null : jobs.first;
     return _Card(
       title: '当前任务',
       child: Column(
@@ -612,7 +615,10 @@ class _IndexingPageState extends ConsumerState<IndexingPage>
                     const SizedBox(height: 4),
                     Text(
                       [
-                        if (job != null) '任务 #${job.id} · ${job.stageLabel}',
+                        if (job != null)
+                          '任务 #${job.id} · ${job.stageLabel}'
+                        else if (latest != null)
+                          '最近任务 #${latest.id} · ${latest.stageLabel}',
                         if (status.elapsedSeconds != null)
                           '已用 ${_formatDuration(status.elapsedSeconds!)}',
                         if (status.etaSeconds != null)
@@ -671,8 +677,8 @@ class _IndexingPageState extends ConsumerState<IndexingPage>
     );
   }
 
-  Widget _phaseCard(ScanStatus status) {
-    final scan = status.scan;
+  Widget _phaseCard(ScanStatus status, List<ScanJob> jobs) {
+    final scanRow = _scanRow(status, jobs);
     final finalizePending = status.finalizeTotal > status.finalizeDone
         ? status.finalizeTotal - status.finalizeDone
         : 0;
@@ -688,9 +694,9 @@ class _IndexingPageState extends ConsumerState<IndexingPage>
             icon: LucideIcons.compass,
             title: '扫描',
             active: status.scanning,
-            trailing: status.scanning ? '进行中' : '已完成',
-            trailingColor: status.scanning ? AppColors.accent : AppColors.ok,
-            detail: _scanDetail(scan),
+            trailing: scanRow.trailing,
+            trailingColor: scanRow.color,
+            detail: scanRow.detail,
           ),
           const Divider(height: 1),
           _counterRow(LucideIcons.palette, '色彩', status.color),
@@ -1980,9 +1986,11 @@ String _statusHeadline(ScanStatus status, {bool cancelling = false}) {
   return '空闲 · 没有正在进行的任务';
 }
 
-Color _statusColor(ScanJob job) => switch (job.status) {
-  'running' => AppColors.accent,
-  'success' => AppColors.ok,
+Color _statusColor(ScanJob job) => _jobStatusColor(job.status);
+
+Color _jobStatusColor(String status) => switch (status) {
+  'pending' || 'running' => AppColors.accent,
+  'success' || 'completed' => AppColors.ok,
   'failed' => AppColors.danger,
   'cancelled' => AppColors.textTertiary,
   _ => AppColors.textSecondary,
@@ -1991,6 +1999,86 @@ Color _statusColor(ScanJob job) => switch (job.status) {
 String _scanDetail(ScanStageCounters scan) =>
     '已扫描 ${scan.scanned} · 新增 ${scan.added} · 更新 ${scan.updated} · '
     '缺失 ${scan.missing} · 移动 ${scan.moved} · 删除 ${scan.deleted}';
+
+/// 扫描行的展示数据：运行中优先用 `/api/scan/status` 的实时计数，
+/// 空闲时回退到任务历史。
+///
+/// 背景：任务结束后后端会把 `status.job` 置 null、`scan` 计数归零
+/// （同一时刻 `/api/health` 的 `checks.scan` 仍保留 job_id 与扫过的文件数），
+/// 只读 status 就会把「已完成」渲染成「已扫描 0 · 新增 0 …」。
+/// 页面本来每轮都拉 `GET /api/scan/jobs`，直接拿最近一条补齐即可。
+({String trailing, Color color, String detail}) _scanRow(
+  ScanStatus status,
+  List<ScanJob> jobs,
+) {
+  // 运行中：实时计数是权威的（刚起步时 scanned 也可能还是 0）。
+  if (status.scanning) {
+    return (
+      trailing: '进行中',
+      color: AppColors.accent,
+      detail: _scanDetail(status.scan),
+    );
+  }
+
+  final brief = status.job;
+  ScanJob? history;
+  if (brief != null) {
+    // 后端若已带上「最近一次」摘要，优先找同一条任务的历史计数。
+    for (final job in jobs) {
+      if (job.id == brief.id) {
+        history = job;
+        break;
+      }
+    }
+  } else if (jobs.isNotEmpty) {
+    history = jobs.first;
+  }
+
+  if (status.scan.scanned == 0 && history != null) {
+    return (
+      trailing: _scanPhaseLabel(history.status, history.stage),
+      color: _jobStatusColor(history.status),
+      detail: _scanDetail(_scanCountersOf(history)),
+    );
+  }
+
+  if (brief == null) {
+    return (
+      trailing: '从未扫描',
+      color: AppColors.textTertiary,
+      detail: '暂无扫描记录',
+    );
+  }
+  return (
+    trailing: _scanPhaseLabel(brief.status, brief.stage),
+    color: _jobStatusColor(brief.status),
+    detail: _scanDetail(status.scan),
+  );
+}
+
+/// 扫描阶段自己的状态：任务在跑但已进入 processing / finalizing 时，
+/// 「扫描」这一行应显示已完成，而不是笼统的「进行中」。
+String _scanPhaseLabel(String status, String stage) {
+  if (status == 'running' || status == 'pending') {
+    return stage == 'scanning' ? '进行中' : '已完成';
+  }
+  return switch (status) {
+    'success' || 'completed' => '已完成',
+    'failed' => '失败',
+    'cancelled' => '已取消',
+    _ => status,
+  };
+}
+
+/// 任务记录里的计数 → 扫描阶段计数（字段一一对应）。
+ScanStageCounters _scanCountersOf(ScanJob job) => ScanStageCounters(
+  scanned: job.scannedCount,
+  added: job.addedCount,
+  updated: job.updatedCount,
+  missing: job.missingCount,
+  moved: job.movedCount,
+  deleted: job.deletedCount,
+);
 
 String _counterDetail(StageCounter counter) {
   if (counter.total == 0) return '暂无任务';

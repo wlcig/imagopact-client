@@ -30,6 +30,9 @@ import 'package:lucide_icons_flutter/lucide_icons.dart';
 /// 点按显示界面与系统栏，双击收藏 / 取消收藏，右滑下一张、左滑上一张。
 const Key chromeKey = ValueKey('browse-chrome');
 
+/// 锁定全屏后右侧常驻的解锁角标（界面隐藏后唯一可点的入口）。
+const Key lockBadgeKey = ValueKey('browse-lock-badge');
+
 /// 底部一排操作按钮之间的水平间距（五者相同，整体居中）。
 const double _actionGap = 30;
 
@@ -79,6 +82,24 @@ class _BrowsePageState extends ConsumerState<BrowsePage>
   /// 归零 → 画面瞬间退回「底图 + 40% 黑蒙版」（实测亮度正好掉到 0.60 倍）
   /// 再 220ms 淡入，观感就是 pin / 取消 pin 时黑一下。现在改用 IgnorePointer 摘手势。
   bool _pinned = false;
+
+  /// 锁定全屏：界面不再响应点按唤出，只在右侧留一个锁图标可解。
+  ///
+  /// 与 [_pinned] 是两件事——锁**不**暂停自动轮换，它只锁「界面显隐」这一层，
+  /// 用来防误触（相框 / 投屏时点一下就把界面顶出来最烦人）。
+  bool _locked = false;
+
+  /// 锁图标当前是否亮着：锁定后亮 3 秒自动淡出（不挡画面），
+  /// 点一下画面会再亮一次，点图标本身才解锁。
+  bool _lockBadgeShown = false;
+  Timer? _lockBadgeTimer;
+
+  /// 锁图标亮着多久后自动淡出（淡入淡出本身的快慢见 [_lockBadgeFade]）。
+  static const Duration _lockBadgeStay = Duration(seconds: 3);
+
+  /// 锁图标显隐的过渡时长：点一下就要「立刻」出现/消失，
+  /// 200ms 那种慢吞吞的淡入会显得发黏，这里压到 90ms。
+  static const Duration _lockBadgeFade = Duration(milliseconds: 90);
   Timer? _rotateTimer;
   Timer? _toastTimer;
   _ToastData? _toast;
@@ -109,7 +130,9 @@ class _BrowsePageState extends ConsumerState<BrowsePage>
   /// 预取窗口越界时「补下一批」是在哪个 items 长度上触发的（同上，防重复请求）。
   int _moreRequestedAt = -1;
 
-  bool get _chromeVisible => !widget.immersive;
+  /// 界面可见 = 非沉浸态且未锁定。锁定时即使外壳因为别的原因退回了非沉浸，
+  /// 界面也不跟着冒出来（锁是自己这一层的事）。
+  bool get _chromeVisible => !_locked && !widget.immersive;
 
   /// 屏幕常亮：沉浸观看时不让平板自动熄屏。平台不支持时静默忽略。
   Future<void> _setWakelock(bool enable) async {
@@ -208,6 +231,7 @@ class _BrowsePageState extends ConsumerState<BrowsePage>
     WidgetsBinding.instance.removeObserver(this);
     _rotateTimer?.cancel();
     _toastTimer?.cancel();
+    _lockBadgeTimer?.cancel();
     _firstFrameFallback?.cancel();
     _splashFadeTimer?.cancel();
     _controller.dispose();
@@ -359,6 +383,12 @@ class _BrowsePageState extends ConsumerState<BrowsePage>
   // ---------------- 交互 ----------------
 
   void _toggleChrome() {
+    // 锁定后点按一律不唤出界面：只把已淡出的锁图标再亮 3 秒，
+    // 要真正恢复浏览必须点这个图标。
+    if (_locked) {
+      _showLockBadge();
+      return;
+    }
     // 只切状态：排程统一交给 didUpdateWidget（此处 widget.immersive 还是旧值）。
     widget.onSetImmersive(!widget.immersive);
     // 显示界面时侧边导航会出现，PageView 视口会变窄；若此刻自动翻页动画
@@ -374,6 +404,51 @@ class _BrowsePageState extends ConsumerState<BrowsePage>
 
   /// toggle 后的沉浸态（toggle 前 widget.immersive 是旧值，取反即为目标态）。
   bool get _immersiveAfterToggle => !widget.immersive;
+
+  /// 锁定全屏浏览：收起界面并让点按失效，只在右侧留一个锁图标。
+  ///
+  /// 从「界面可见」点进来时外壳还是非沉浸态，所以要显式压到沉浸；
+  /// 排程交给 didUpdateWidget（immersive 变化时它会重新计时），
+  /// 锁定期间 [_chromeVisible] 为 false，自动轮换照常跑——锁的是界面，不是画面。
+  void _lockChrome() {
+    if (_locked) return;
+    setState(() => _locked = true);
+    widget.onSetImmersive(true);
+    _showLockBadge();
+    _showToast(
+      '已锁定全屏 · 点按画面唤出锁图标',
+      icon: LucideIcons.lock,
+      color: AppColors.accent,
+    );
+  }
+
+  /// 亮出右侧锁图标，[_lockBadgeStay] 后自动淡出（重复调用只重新计时）。
+  ///
+  /// 图标 3 秒后消失是为了不挡画面；锁定期间点一下画面就能再叫出来一次，
+  /// 所以「解锁入口」始终是可达的，不需要常驻可见。
+  void _showLockBadge() {
+    if (!_locked) return;
+    _lockBadgeTimer?.cancel();
+    if (!_lockBadgeShown) setState(() => _lockBadgeShown = true);
+    _lockBadgeTimer = Timer(_lockBadgeStay, () {
+      if (!mounted || !_locked) return;
+      setState(() => _lockBadgeShown = false);
+    });
+  }
+
+  /// 解锁：只解除「点按不再唤出界面」这条限制，**画面仍留在全屏浏览**。
+  ///
+  /// 解锁后不把外壳拉回非沉浸（那会直接把界面顶出来、画面被侧边导航挤窄）；
+  /// 想要界面时点一下画面即可，跟没锁过一样。
+  void _unlockChrome() {
+    if (!_locked) return;
+    _lockBadgeTimer?.cancel();
+    setState(() {
+      _locked = false;
+      _lockBadgeShown = false;
+    });
+    widget.onSetImmersive(true);
+  }
 
   /// 喜欢 / 取消喜欢（双击或界面按钮）：状态在共享反馈里，别处改了这里立刻一致。
   Future<void> _toggleLike(ImageBrief brief) async {
@@ -502,9 +577,13 @@ class _BrowsePageState extends ConsumerState<BrowsePage>
     for (var offset = 1; offset <= count; offset++) {
       final target = index + offset;
       if (target < 0 || target >= items.length) continue;
+      final brief = items[target];
       precacheImage(
-        browseThumbImage(
-          uri: _client.thumbUri(items[target].id, size: size),
+        browseDisplayImage(
+          thumbUri: _client.thumbUri(brief.id, size: size),
+          originalUri: _client.fileUri(brief.id),
+          // 动图预取的也是原图：给它预取缩略图等于缓存一份用不上的首帧。
+          isAnimated: brief.isAnimated,
           headers: headers,
           context: context,
         ),
@@ -540,6 +619,7 @@ class _BrowsePageState extends ConsumerState<BrowsePage>
         context,
         ref.read(appSettingsProvider).browseThumbLevel,
       ),
+      isAnimated: brief.isAnimated,
     );
     if (!mounted) return;
     _scheduleRotation();
@@ -612,6 +692,9 @@ class _BrowsePageState extends ConsumerState<BrowsePage>
           final thumbLevel = ref.watch(
             appSettingsProvider.select((s) => s.browseThumbLevel),
           );
+          // 锁图标是否该亮着：界面可见时作为「进入锁定」的入口常驻；
+          // 锁定后只亮 [_lockBadgeStay]（点画面会再亮一次）。
+          final lockBadgeShown = _locked ? _lockBadgeShown : _chromeVisible;
           WidgetsBinding.instance.addPostFrameCallback((_) {
             if (mounted) _seedFeedback(currentId);
           });
@@ -738,6 +821,34 @@ class _BrowsePageState extends ConsumerState<BrowsePage>
                   right: 16,
                   child: SafeArea(child: _PinBadge(onTap: _togglePin)),
                 ),
+              // 屏幕右侧**中部**的锁图标（不是右上角工具栏）：界面可见时是
+              // 「进入锁定」的入口；锁定后界面全隐，它亮 [_lockBadgeStay] 再
+              // 自动淡出，点一下画面会立刻再亮一次，点图标本身才解锁。
+              // 常驻渲染、只用 opacity 开关：跟着界面一起淡，不会「啪」地消失。
+              // 用 Align 而不是铺满的点击层——图标以外的手势照旧穿透到画面。
+              Positioned.fill(
+                child: IgnorePointer(
+                  // 不可见时不接收点击，让下面的画面层接住「点一下唤出图标」。
+                  ignoring: !lockBadgeShown,
+                  child: Align(
+                    alignment: Alignment.centerRight,
+                    child: SafeArea(
+                      child: Padding(
+                        padding: const EdgeInsets.only(right: 12),
+                        child: AnimatedOpacity(
+                          key: lockBadgeKey,
+                          opacity: lockBadgeShown ? 1 : 0,
+                          duration: _lockBadgeFade,
+                          child: _LockBadge(
+                            locked: _locked,
+                            onTap: _locked ? _unlockChrome : _lockChrome,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
               // 首张高清图出来之前盖住深色 viewer 底：版式与启动页完全一致，
               // 视觉上只是文案从「正在读取本地配置」换成「正在取图」。
               if (_splashVisible)
@@ -786,6 +897,38 @@ class _PinBadge extends StatelessWidget {
                 style: TextStyle(color: Colors.white, fontSize: 12),
               ),
             ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 锁定全屏时常驻的解锁角标：界面全隐，只有它在右侧可点。
+/// 屏幕右侧中部的锁图标：未锁定时是「进入锁定」的入口，锁定后变成「解锁」。
+class _LockBadge extends StatelessWidget {
+  const _LockBadge({required this.locked, required this.onTap});
+
+  final bool locked;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Tooltip(
+      message: locked ? '解除锁定 · 留在全屏浏览' : '锁定全屏 · 点按不再唤出界面',
+      child: Material(
+        color: Colors.black.withValues(alpha: 0.55),
+        shape: const CircleBorder(),
+        child: InkWell(
+          customBorder: const CircleBorder(),
+          onTap: onTap,
+          child: Padding(
+            padding: const EdgeInsets.all(12),
+            child: Icon(
+              locked ? LucideIcons.lock : LucideIcons.lockOpen,
+              size: 20,
+              color: locked ? AppColors.accent : Colors.white,
+            ),
           ),
         ),
       ),

@@ -191,9 +191,12 @@ class _PhotoStageState extends State<PhotoStage> {
               onReady: _markBackdropReady,
             ),
           // 高清：按设置档位取图（够清晰又不至于过大），cover 铺满整屏。
+          // 动图（GIF / 动图 WebP）改走原图，缩略图只有首帧、放上来不会动。
           _RemoteImage(
             key: const ValueKey('browse-sharp'),
             uri: widget.client.thumbUri(id, size: widget.thumbSize),
+            originalUri: widget.client.fileUri(id),
+            isAnimated: widget.brief.isAnimated,
             headers: headers,
             fit: BoxFit.cover,
             onFrameReady: _markSharpReady,
@@ -268,12 +271,22 @@ class _RemoteImage extends StatefulWidget {
   const _RemoteImage({
     super.key,
     required this.uri,
+    required this.originalUri,
+    required this.isAnimated,
     required this.headers,
     required this.fit,
     this.onFrameReady,
   });
 
+  /// 缩略图地址（静图用）。
   final Uri uri;
+
+  /// 原图地址（动图用；`/file` 才会回完整动图）。
+  final Uri originalUri;
+
+  /// 动图：走原图且不夹解码尺寸，否则每一帧都会被缩一次。
+  final bool isAnimated;
+
   final Map<String, String> headers;
   final BoxFit fit;
 
@@ -300,8 +313,10 @@ class _RemoteImageState extends State<_RemoteImage> {
         duration: const Duration(milliseconds: 220),
         curve: Curves.easeOut,
         child: Image(
-          image: browseThumbImage(
-            uri: widget.uri,
+          image: browseDisplayImage(
+            thumbUri: widget.uri,
+            originalUri: widget.originalUri,
+            isAnimated: widget.isAnimated,
             headers: widget.headers,
             context: context,
           ),
@@ -328,7 +343,7 @@ class _RemoteImageState extends State<_RemoteImage> {
                   ),
                   const SizedBox(height: 8),
                   Text(
-                    '缩略图加载失败',
+                    widget.isAnimated ? '动图加载失败' : '缩略图加载失败',
                     style: TextStyle(
                       color: AppColors.textTertiary.withValues(alpha: 0.9),
                       fontSize: 12,

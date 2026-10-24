@@ -272,4 +272,90 @@ void main() {
     );
     expect(find.textContaining('已清空 3 条任务记录'), findsOneWidget);
   });
+
+  /// 任务结束后的真实返回（后端 1.70 实测）：`job` 为 null、`scan` 计数全部归零，
+  /// 但 `/api/scan/jobs` 里仍留着这一轮的 scanned_count。
+  Map<String, Object?> finishedIdleStatus() => {
+    'job': null,
+    'scan': {
+      'scanned': 0,
+      'added': 0,
+      'updated': 0,
+      'missing': 0,
+      'moved': 0,
+      'deleted': 0,
+    },
+    'processing': {
+      'color': {'pending': 0, 'done': 68170, 'failed': 1},
+      'embedding': {'pending': 0, 'done': 68161, 'failed': 10},
+      'tag': {'pending': 0, 'done': 68161, 'failed': 0},
+    },
+    'finalizing': {'total': 0, 'recomputed': 0},
+    'updated_at': '2026-10-24T14:00:00+08:00',
+  };
+
+  Map<String, Object?> job20() => {
+    'id': 20,
+    'root_id': null,
+    'trigger_type': 'manual',
+    'status': 'success',
+    'stage': 'finalizing',
+    'cancel_requested': false,
+    'scanned_count': 68174,
+    'added_count': 0,
+    'updated_count': 0,
+    'missing_count': 0,
+    'moved_count': 0,
+    'deleted_count': 0,
+    'metadata_count': 68171,
+    'embedded_count': 68161,
+    'tagged_count': 68161,
+    'failed_count': 10,
+    'error_message': '',
+    'started_at': '2026-10-24T13:47:48+08:00',
+    'finished_at': '2026-10-24T13:48:29+08:00',
+  };
+
+  testWidgets('任务结束后 scan 计数归零：扫描行回退到最近一次任务', (tester) async {
+    await pump(
+      tester,
+      clientWith(
+        (path) => switch (path) {
+          '/api/scan/status' => finishedIdleStatus(),
+          '/api/scan/jobs' => {
+            'jobs': [job20()],
+          },
+          '/api/scan/roots' => {'roots': <Object?>[]},
+          '/api/process-jobs' => {'jobs': <Object?>[]},
+          _ => {'items': <Object?>[], 'total': 0},
+        },
+      ),
+    );
+
+    expect(find.text('空闲 · 没有正在进行的任务'), findsOneWidget);
+    // 副标题指回最近一次任务，而不是空着。
+    expect(find.textContaining('最近任务 #20'), findsOneWidget);
+    // 关键回归：不能被 status 的 0 覆盖掉历史里的真实计数。
+    expect(find.textContaining('已扫描 68174'), findsOneWidget);
+    expect(find.textContaining('已扫描 0'), findsNothing);
+  });
+
+  testWidgets('从没扫描过：扫描行显示「从未扫描」，不显示「已扫描 0」', (tester) async {
+    await pump(
+      tester,
+      clientWith(
+        (path) => switch (path) {
+          '/api/scan/status' => finishedIdleStatus(),
+          '/api/scan/jobs' => {'jobs': <Object?>[]},
+          '/api/scan/roots' => {'roots': <Object?>[]},
+          '/api/process-jobs' => {'jobs': <Object?>[]},
+          _ => {'items': <Object?>[], 'total': 0},
+        },
+      ),
+    );
+
+    expect(find.text('从未扫描'), findsOneWidget);
+    expect(find.text('暂无扫描记录'), findsOneWidget);
+    expect(find.textContaining('已扫描 0'), findsNothing);
+  });
 }

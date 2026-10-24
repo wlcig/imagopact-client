@@ -69,6 +69,13 @@ class FakeBackend {
           .map((e) => (e as num).toInt())
           .toList();
       batchCalls.add(ids);
+      // 与真实后端一致：单次最多 200 个 id，超出直接 400。
+      // 客户端不分片的话，任何 >200 张的图集都会在图集详情里炸掉。
+      if (ids.length > 200) {
+        return _json({
+          'error': {'code': 'invalid_param', 'message': '一次最多查询 200 个 id'},
+        }, 400);
+      }
       if (batchFails) {
         return _json({
           'error': {'code': 'internal', 'message': '批量元数据失败'},
@@ -142,11 +149,24 @@ class FakeBackend {
       });
     }
     if (path.startsWith('/api/collections/') && path.endsWith('/images')) {
+      final body = request.body;
       collectionCalls.add({
         'method': request.method,
         'path': path,
-        'body': request.body,
+        'body': body,
       });
+      if (request.method == 'POST') {
+        final ids = ((jsonDecode(body) as Map)['ids'] as List?) ?? const [];
+        // 同真实后端：加入成员单次最多 200 个。
+        if (ids.length > 200) {
+          return _json({
+            'error': {
+              'code': 'invalid_param',
+              'message': '一次最多添加 200 个 id',
+            },
+          }, 400);
+        }
+      }
       return _json({
         'data': {'ok': true},
       });

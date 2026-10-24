@@ -117,6 +117,7 @@ class _ImageDetailPageState extends ConsumerState<ImageDetailPage> {
         context,
         ref.read(appSettingsProvider).browseThumbLevel,
       ),
+      isAnimated: detail.isAnimated,
     );
   }
 

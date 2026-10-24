@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show RenderAbstractViewport, RenderBox;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/api_client.dart';
@@ -18,13 +19,31 @@ import '../detail/image_detail_page.dart';
 
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
+/// 分页控件锚点（测试用；与 `chromeKey` 同风格，避免测试依赖私有 Widget）。
+const Key collectionPagerKey = ValueKey('collection-pager');
+const Key collectionPrevPageKey = ValueKey('collection-prev-page');
+const Key collectionNextPageKey = ValueKey('collection-next-page');
+
 /// 图集详情（前端需求 2 · 组织）：
 /// 属性与播放参数、成员增删（智能图集移除后可撤销）、智能图集排除列表、
 /// 以及自实现的简版播放。
+///
+/// 成员网格**按页取 brief**：全量只保留 id（int，上万张也就几十 KB），
+/// 每次仅拉当前页的元数据，底部用「上一页 / 下一页」显式翻页——不做滚动自动加载。
 class CollectionDetailPage extends ConsumerStatefulWidget {
-  const CollectionDetailPage({super.key, required this.collectionId});
+  const CollectionDetailPage({
+    super.key,
+    required this.collectionId,
+    this.pageSize = defaultPageSize,
+  });
+
+  /// 每页成员数。60 在平板上约 4 行（3 列）或 5 行（2 列），一屏上下够看。
+  static const int defaultPageSize = 60;
 
   final int collectionId;
+
+  /// 每页成员数（默认 [defaultPageSize]；测试可调小以免翻十几屏）。
+  final int pageSize;
 
   @override
   ConsumerState<CollectionDetailPage> createState() =>
@@ -37,18 +56,46 @@ class _CollectionDetailPageState extends ConsumerState<CollectionDetailPage> {
   late final GalleryApi _gallery = GalleryApi(_client);
 
   CollectionDetail? _detail;
+
+  /// 全量成员 id（顺序与服务端一致）。只存 int，不存 brief。
   List<int> _memberIds = const [];
+
+  /// 当前页的 brief（只这一页，进内存的图片对象数与页大小同阶）。
   List<ImageBrief> _members = const [];
   List<ImageBrief> _exclusions = const [];
+
+  /// 当前页码，1 起。
+  int _page = 1;
+  bool _pageLoading = false;
+
+  /// 成员区起点在滚动视图里的偏移，翻页后回到这里。
+  /// 头部滑出视口后 sliver 子节点会被回收，所以要在可见时记下来备用。
+  double? _membersOffset;
+
+  final ScrollController _scroll = ScrollController();
+  final GlobalKey _membersKey = GlobalKey();
 
   bool _loading = true;
   bool _busy = false;
   ApiException? _error;
 
+  int get _total => _memberIds.length;
+
+  int get _pageCount => _pagesOf(_total);
+
+  int _pagesOf(int total) =>
+      total <= 0 ? 1 : (total - 1) ~/ widget.pageSize + 1;
+
   @override
   void initState() {
     super.initState();
     _load();
+  }
+
+  @override
+  void dispose() {
+    _scroll.dispose();
+    super.dispose();
   }
 
   // ---------------- 数据 ----------------
@@ -57,11 +104,12 @@ class _CollectionDetailPageState extends ConsumerState<CollectionDetailPage> {
     setState(() {
       _loading = true;
       _error = null;
+      _page = 1;
     });
     try {
       final detail = await _api.collection(widget.collectionId);
       final ids = await _fetchMemberIds();
-      final briefs = await _gallery.batchBriefs(ids);
+      final briefs = await _briefsOfPage(ids, 1);
       final exclusions = detail.isSmart
           ? await _loadExclusions()
           : const <ImageBrief>[];
@@ -82,8 +130,17 @@ class _CollectionDetailPageState extends ConsumerState<CollectionDetailPage> {
     }
   }
 
+  /// 取第 [page] 页的 brief（1 起）。越界返回空。
+  Future<List<ImageBrief>> _briefsOfPage(List<int> ids, int page) {
+    final start = (page - 1) * widget.pageSize;
+    if (start >= ids.length) return Future.value(const []);
+    final end = min(start + widget.pageSize, ids.length);
+    return _gallery.batchBriefs(ids.sublist(start, end));
+  }
+
   /// 把所有成员 id 拉全（智能图集可能有上万张）。
   ///
+  /// 只取 id，不取元数据，所以内存与耗时都很轻（上万张 ≈ 50 次 id 请求）。
   /// 加了三个护栏：游标必须真的前进（后端若返回同一个游标就是死循环，
   /// 会无限请求把内存吃满）、页数上限、以及不重复累加同一页的 id。
   Future<List<int>> _fetchMemberIds() async {
@@ -119,11 +176,17 @@ class _CollectionDetailPageState extends ConsumerState<CollectionDetailPage> {
   }
 
   /// 成员或排除项变动后重新拉一次（属性里的成员数也要跟着变）。
-  Future<void> _reloadMembers() async {
+  ///
+  /// 只重新取 id 与**当前页**的 brief；成员被删后当前页可能越界，自动收敛到末页。
+  /// [goLast] 用于「添加成员」——新图在末尾，直接翻到最后一页给用户看。
+  Future<void> _reloadMembers({bool goLast = false}) async {
     try {
       final detail = await _api.collection(widget.collectionId);
       final ids = await _fetchMemberIds();
-      final briefs = await _gallery.batchBriefs(ids);
+      final target = goLast ? _pagesOf(ids.length) : _page;
+      final pages = _pagesOf(ids.length);
+      final page = target < 1 ? 1 : (target > pages ? pages : target);
+      final briefs = await _briefsOfPage(ids, page);
       final exclusions = detail.isSmart
           ? await _loadExclusions()
           : const <ImageBrief>[];
@@ -133,11 +196,64 @@ class _CollectionDetailPageState extends ConsumerState<CollectionDetailPage> {
         _memberIds = ids;
         _members = briefs;
         _exclusions = exclusions;
+        _page = page;
       });
+      _scrollToMembers();
     } on ApiException catch (e) {
       if (!mounted) return;
       _snack(_errorText(e));
     }
+  }
+
+  // ---------------- 翻页 ----------------
+
+  /// 显式翻页（不做滚动自动加载）：只拉目标页的 brief。
+  Future<void> _goToPage(int page) async {
+    if (_pageLoading) return;
+    final pages = _pageCount;
+    final target = page < 1 ? 1 : (page > pages ? pages : page);
+    if (target == _page) return;
+    setState(() => _pageLoading = true);
+    try {
+      final briefs = await _briefsOfPage(_memberIds, target);
+      if (!mounted) return;
+      setState(() {
+        _page = target;
+        _members = briefs;
+        _pageLoading = false;
+      });
+      _scrollToMembers();
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      setState(() => _pageLoading = false);
+      _snack(_errorText(e));
+    }
+  }
+
+  /// 翻页后把视口拉回成员区开头，否则会停在上一页的中间位置。
+  void _scrollToMembers() {
+    if (!_scroll.hasClients) return;
+    final offset = _membersOffset;
+    if (offset == null) return;
+    final max = _scroll.position.maxScrollExtent;
+    _scroll.animateTo(
+      offset > max ? max : offset,
+      duration: const Duration(milliseconds: 220),
+      curve: Curves.easeOut,
+    );
+  }
+
+  /// 成员区可见时记下它距滚动起点的偏移（滑出视口后 sliver 子节点会被回收，
+  /// 那时 `_membersKey.currentContext` 为 null，只能靠这份缓存）。
+  void _syncMembersOffset() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final box = _membersKey.currentContext?.findRenderObject();
+      if (box is! RenderBox || !box.attached) return;
+      final viewport = RenderAbstractViewport.maybeOf(box);
+      if (viewport == null) return;
+      _membersOffset = viewport.getOffsetToReveal(box, 0).offset;
+    });
   }
 
   // ---------------- 操作 ----------------
@@ -220,7 +336,8 @@ class _CollectionDetailPageState extends ConsumerState<CollectionDetailPage> {
       await _api.addCollectionImages(widget.collectionId, ids);
       if (!mounted) return;
       _snack('已添加 ${ids.length} 张');
-      await _reloadMembers();
+      // 新加的图在末尾，直接翻到最后一页，省得用户自己找。
+      await _reloadMembers(goLast: true);
     } on ApiException catch (e) {
       if (!mounted) return;
       _snack(_errorText(e));
@@ -303,6 +420,8 @@ class _CollectionDetailPageState extends ConsumerState<CollectionDetailPage> {
   @override
   Widget build(BuildContext context) {
     final detail = _detail;
+    // 成员区每次重建都记一次偏移（头部滑出视口后拿不到它的 RenderBox）。
+    if (detail != null) _syncMembersOffset();
     return Scaffold(
       appBar: AppBar(
         title: Text(detail?.name ?? '图集'),
@@ -314,7 +433,7 @@ class _CollectionDetailPageState extends ConsumerState<CollectionDetailPage> {
               tooltip: '重算成员',
             ),
           IconButton(
-            onPressed: _members.isEmpty ? null : _play,
+            onPressed: _total == 0 ? null : _play,
             icon: const Icon(LucideIcons.play),
             tooltip: '播放',
           ),
@@ -346,6 +465,7 @@ class _CollectionDetailPageState extends ConsumerState<CollectionDetailPage> {
       onRefresh: _load,
       color: AppColors.accent,
       child: CustomScrollView(
+        controller: _scroll,
         slivers: [
           SliverPadding(
             padding: const EdgeInsets.fromLTRB(20, 12, 20, 0),
@@ -362,13 +482,22 @@ class _CollectionDetailPageState extends ConsumerState<CollectionDetailPage> {
             ),
           SliverPadding(
             padding: const EdgeInsets.fromLTRB(20, 8, 20, 8),
-            sliver: SliverToBoxAdapter(child: _membersHeader()),
+            sliver: SliverToBoxAdapter(
+              child: KeyedSubtree(key: _membersKey, child: _membersHeader()),
+            ),
           ),
-          if (_members.isEmpty)
+          if (_total == 0)
             const SliverToBoxAdapter(child: _EmptyMembers())
-          else
+          else ...[
+            if (_pageLoading)
+              const SliverToBoxAdapter(
+                child: Padding(
+                  padding: EdgeInsets.symmetric(horizontal: 20),
+                  child: LinearProgressIndicator(minHeight: 2),
+                ),
+              ),
             SliverPadding(
-              padding: const EdgeInsets.fromLTRB(20, 8, 20, 40),
+              padding: const EdgeInsets.fromLTRB(20, 8, 20, 12),
               sliver: SliverGrid(
                 gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
                   maxCrossAxisExtent: 300,
@@ -387,6 +516,15 @@ class _CollectionDetailPageState extends ConsumerState<CollectionDetailPage> {
                 }, childCount: _members.length),
               ),
             ),
+            // 底部显式分页：只点按钮翻页，不随滚动自动加载。只有一页时不显示。
+            if (_pageCount > 1)
+              SliverPadding(
+                padding: const EdgeInsets.fromLTRB(20, 0, 20, 40),
+                sliver: SliverToBoxAdapter(child: _pager()),
+              )
+            else
+              const SliverToBoxAdapter(child: SizedBox(height: 40)),
+          ],
         ],
       ),
     );
@@ -595,6 +733,7 @@ class _CollectionDetailPageState extends ConsumerState<CollectionDetailPage> {
   }
 
   Widget _membersHeader() {
+    final pages = _pageCount;
     return Row(
       children: [
         const Text(
@@ -603,7 +742,7 @@ class _CollectionDetailPageState extends ConsumerState<CollectionDetailPage> {
         ),
         const SizedBox(width: 8),
         Text(
-          '${_members.length} 张',
+          pages > 1 ? '共 $_total 张 · 第 $_page / $pages 页' : '共 $_total 张',
           style: const TextStyle(color: AppColors.textSecondary, fontSize: 13),
         ),
         const Spacer(),
@@ -611,6 +750,56 @@ class _CollectionDetailPageState extends ConsumerState<CollectionDetailPage> {
           onPressed: _addMembers,
           icon: const Icon(LucideIcons.plus, size: 18),
           label: const Text('添加成员'),
+        ),
+      ],
+    );
+  }
+
+  /// 底部分页条：上一页 / 页码 / 下一页。
+  ///
+  /// 刻意不给「滚动到底自动加载」——成员多时自动加载会一直往下吞内存，
+  /// 也让用户失去「我在第几页」的空间感。样式与「全部图片」页保持一致。
+  Widget _pager() {
+    final pages = _pageCount;
+    final atFirst = _page <= 1;
+    final atLast = _page >= pages;
+    final pageLabel = _pageLoading
+        ? '第 $_page / $pages 页 · 加载中…'
+        : '第 $_page / $pages 页';
+    return Row(
+      key: collectionPagerKey,
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        OutlinedButton.icon(
+          key: collectionPrevPageKey,
+          onPressed: (atFirst || _pageLoading)
+              ? null
+              : () => _goToPage(_page - 1),
+          icon: const Icon(LucideIcons.chevronLeft, size: 18),
+          label: const Text('上一页'),
+        ),
+        const SizedBox(width: 14),
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+          decoration: BoxDecoration(
+            color: AppColors.surface,
+            borderRadius: BorderRadius.circular(999),
+            border: Border.all(color: AppColors.outline),
+          ),
+          child: Text(
+            '$pageLabel · 共 $_total 张',
+            style: const TextStyle(
+              fontSize: 12.5,
+              color: AppColors.textSecondary,
+            ),
+          ),
+        ),
+        const SizedBox(width: 14),
+        FilledButton.icon(
+          key: collectionNextPageKey,
+          onPressed: (atLast || _pageLoading) ? null : () => _goToPage(_page + 1),
+          icon: const Icon(LucideIcons.chevronRight, size: 18),
+          label: const Text('下一页'),
         ),
       ],
     );
@@ -637,6 +826,9 @@ class _CollectionDetailPageState extends ConsumerState<CollectionDetailPage> {
 }
 
 /// 属性卡片容器：留白 + 描边分层。
+///
+/// 内层套一层透明 `Material`：带底色的 `Container` 会挡住 `SwitchListTile`
+/// 的水波纹（debug 下还会直接抛断言），加一层最近的 Material 祖先即可。
 class _Card extends StatelessWidget {
   const _Card({required this.child});
 
@@ -651,7 +843,7 @@ class _Card extends StatelessWidget {
         borderRadius: BorderRadius.circular(20),
         border: Border.all(color: AppColors.outline),
       ),
-      child: child,
+      child: Material(type: MaterialType.transparency, child: child),
     );
   }
 }
