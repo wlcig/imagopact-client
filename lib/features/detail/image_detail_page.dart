@@ -6,10 +6,12 @@ import '../../core/api_client.dart';
 import '../../core/app_settings.dart';
 import '../../core/feedback.dart';
 import '../../core/gallery_api.dart';
+import '../../core/media_url.dart';
 import '../../core/providers.dart';
 import '../../core/theme.dart';
 import '../../core/thumb_size.dart';
 import '../../models/image_detail.dart';
+import '../../widgets/signed_media_image.dart';
 import '../browse/widgets/zoom_viewer.dart';
 import '../search/search_page.dart';
 import 'image_tags_panel.dart';
@@ -108,16 +110,23 @@ class _ImageDetailPageState extends ConsumerState<ImageDetailPage> {
   Future<void> _openZoom() async {
     final detail = _detail;
     if (detail == null) return;
+    final thumbSize = browseThumbSize(
+      context,
+      ref.read(appSettingsProvider).browseThumbLevel,
+    );
     await showZoomViewer(
       context,
       imageId: detail.id,
       client: _client,
       // 与详情页垫底、浏览页都用同一档位，跨页不重复请求。
-      thumbSize: browseThumbSize(
-        context,
-        ref.read(appSettingsProvider).browseThumbLevel,
-      ),
+      thumbSize: thumbSize,
       isAnimated: detail.isAnimated,
+      // 详情页语义就是「看原图」：这里也放开解码上限（默认会夹到 2560）。
+      // 与主图共用同一个缓存键，等于直接命中已经解码好的那份，不重复解码。
+      fullResolution: true,
+      // v1.72：detail 自带签名 URL，直接复用。
+      thumbRef: MediaUrls.thumbOfDetail(detail, _client, size: thumbSize),
+      originalRef: MediaUrls.fileOfDetail(detail, _client),
     );
   }
 
@@ -225,15 +234,16 @@ class _ImageDetailPageState extends ConsumerState<ImageDetailPage> {
   }
 }
 
-/// 原图预览：静态图与动图都直接取原图（动图按完整动画播放）。
+/// 原图预览：**按原始像素解码**（动图按完整动画播放）。
 ///
 /// 缩略图只有首帧、放大也看不清，所以详情页不再做「先缩略图、手点看原图」，
 /// 进来就是原图；浏览页仍然走缩略图档位，避免自动轮播时拉大图。
 ///
-/// 但原图动辄 5–20MB，下载 + 解码期间直接铺会黑屏等。这里先用**和浏览页同一个
-/// URL** 的缩略图垫底：那张图浏览页刚画过、还在全局 ImageCache 里
-/// （NetworkImage 的 key 就是 URL+headers，所以直接命中，不再发请求），
-/// 因此从浏览页进详情是秒出的；原图首帧到了再把垫底整层摘掉。
+/// 但原图动辄 5–20MB，下载 + 解码期间直接铺会黑屏等。这里先用**和浏览页
+/// 同一档位、同一个 provider 构造函数**的缩略图垫底：那张图浏览页刚画过、
+/// 还在全局 ImageCache 里（缓存键是 `thumb:<size>:<id>`，与签名 URL 无关，
+/// 所以直接命中，不再发请求），因此从浏览页进详情是秒出的；原图首帧到了
+/// 再把垫底整层摘掉。
 class _OriginalViewer extends StatefulWidget {
   const _OriginalViewer({
     required this.detail,
@@ -254,9 +264,9 @@ class _OriginalViewer extends StatefulWidget {
 class _OriginalViewerState extends State<_OriginalViewer> {
   bool _originalReady = false;
 
-  /// 原图（夹过解码尺寸）的 provider。留着是为了在离开页面时把它从
-  /// imageCache 里踢掉 —— 2560 的解码结果约 20MB，留在缓存里会把接下来
-  /// 要用的缩略图全挤出去，表现就是「看完详情回浏览页，翻页开始卡」。
+  /// 原图（**按原始像素解码**）的 provider。留着是为了在离开页面时把它
+  /// 从 imageCache 里踢掉——24MP 原图的解码结果约 96MB，留在缓存里会把
+  /// 接下来要用的缩略图全挤出去，表现就是「看完详情回浏览页，翻页开始卡」。
   ImageProvider? _originalProvider;
 
   @override
@@ -278,20 +288,51 @@ class _OriginalViewerState extends State<_OriginalViewer> {
     });
   }
 
+  /// 签名失效时重拉详情换新 URL（v1.72，同一稳定缓存键内重试）。
+  Future<MediaRef?> _refreshRef(bool original) async {
+    // 解码档位只看 MediaQuery，与网络响应无关——在 await 之前算好，
+    // 免得异步隙之后再用 context（lint: use_build_context_synchronously）。
+    final thumbSize = browseThumbSize(context, widget.thumbLevel);
+    try {
+      final detail = await GalleryApi(widget.client).detail(widget.detail.id);
+      return original
+          ? MediaUrls.fileOfDetail(detail, widget.client)
+          : MediaUrls.thumbOfDetail(detail, widget.client, size: thumbSize);
+    } on Object {
+      return null;
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final client = widget.client;
     final detail = widget.detail;
-    final headers = client.imageHeaders;
 
-    final originalUri = client.fileUri(detail.id).toString();
-    // 动图不夹解码尺寸：cacheWidth 会让每一帧都缩一次，CPU 代价比省下的内存贵。
-    final ImageProvider original = detail.isAnimated
-        ? NetworkImage(originalUri, headers: headers)
-        : (_originalProvider ??= ResizeImage(
-            NetworkImage(originalUri, headers: headers),
-            width: kOriginalDecodeCap,
-          ));
+    // v1.72：媒体走签名 URL（5 分钟绑设备）。签名失效时重拉详情换新 URL，
+    // 在同一个稳定缓存键内重试——缓存不失效、用户无感。
+    final thumbRef = MediaUrls.thumbOfDetail(
+      detail,
+      client,
+      size: browseThumbSize(context, widget.thumbLevel),
+    );
+    final originalRef = MediaUrls.fileOfDetail(detail, client);
+    // 详情页按**原始像素**解码，不夹尺寸。
+    //
+    // `/file` 回的就是原图字节，但夹尺寸（`ResizeImage(width: 2560)`）会在
+    // 解码阶段把长宽各降一次采样——看起来「能看」，实际放大或看发丝、文字、
+    // 砖缝就明显发糊，且宽 >2560 的图细节直接丢。这里是「看原图」的唯一
+    // 位置，所以解码上限必须放开。
+    //
+    // 内存代价：6000×4000 的 24MP 原图 = 96MB（RGBA）。靠三层兜住：
+    // 1) 离开页面时 evict（见 dispose），不长期占着 imageCache；
+    // 2) 单张超过 imageCache 上限（默认 64MB）的图每次都会重新解码，
+    //    但不会把缩略图长期挤出去；
+    // 3) 详情页一次只显示一张，不存在多张大图叠加。
+    final ImageProvider original = _originalProvider ??= SignedMediaImage(
+      client: client,
+      ref: originalRef,
+      onExpired: () => _refreshRef(true),
+    );
 
     return ColoredBox(
       color: AppColors.viewer,
@@ -304,12 +345,10 @@ class _OriginalViewerState extends State<_OriginalViewer> {
             Center(
               child: Image(
                 image: browseThumbImage(
-                  uri: client.thumbUri(
-                    detail.id,
-                    size: browseThumbSize(context, widget.thumbLevel),
-                  ),
-                  headers: headers,
+                  ref: thumbRef,
+                  client: client,
                   context: context,
+                  onExpired: () => _refreshRef(false),
                 ),
                 fit: BoxFit.contain,
                 filterQuality: FilterQuality.medium,
@@ -322,6 +361,10 @@ class _OriginalViewerState extends State<_OriginalViewer> {
               image: original,
               fit: BoxFit.contain,
               gaplessPlayback: true,
+              // 原图通常远大于屏幕（6000 宽压到 1200）：默认 low 是单次
+              // 双线性采样，缩这么狠会有摩尔纹和锯齿。medium 带 mipmap，
+              // 缩略时反而更干净；放大看时才由 GPU 做双线性，不吃额外内存。
+              filterQuality: FilterQuality.medium,
               frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
                 if (frame != null) _markOriginalReady();
                 return child;

@@ -1,6 +1,11 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <!-- 内网访问后端 REST / 缩略图 -->
     <uses-permission android:name="android.permission.INTERNET"/>
+    <!-- 局域网发现：接收 mDNS（224.0.0.251:5353）多播包。
+         Android 9（API 28）起，未声明本权限的应用收不到多播包；
+         声明后仍必须持有 WifiManager.MulticastLock（见 MainActivity 的
+         imagopact/net 通道）才能真正收到应答，否则发现永远返回空。 -->
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE"/>
     <!-- 定点亮屏：精确闹钟 + 屏幕级 WakeLock（休眠调度「亮屏」规则）。 -->
     <uses-permission android:name="android.permission.WAKE_LOCK"/>
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>

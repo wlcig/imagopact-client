@@ -9,6 +9,8 @@ class ImageBrief {
     this.dominantHex = '',
     this.fileSize = 0,
     this.ext = '',
+    this.thumbnailUrl,
+    this.fileUrl,
   });
 
   final int id;
@@ -22,6 +24,12 @@ class ImageBrief {
   final int fileSize;
   final String ext;
 
+  /// v1.72 签名缩略图 URL（5 分钟绑设备）；老后端为 null。
+  final String? thumbnailUrl;
+
+  /// v1.72 签名原图 URL；老后端为 null。
+  final String? fileUrl;
+
   factory ImageBrief.fromJson(Map<String, dynamic> json) => ImageBrief(
     id: (json['id'] as num).toInt(),
     width: (json['width'] as num?)?.toInt() ?? 0,
@@ -31,6 +39,8 @@ class ImageBrief {
     dominantHex: (json['dominant_hex'] as String?) ?? '',
     fileSize: (json['file_size'] as num?)?.toInt() ?? 0,
     ext: (json['ext'] as String?) ?? '',
+    thumbnailUrl: (json['thumbnail_url'] as String?)?.trim(),
+    fileUrl: (json['file_url'] as String?)?.trim(),
   );
 
   double get aspectRatio => height == 0 ? 1 : width / height;

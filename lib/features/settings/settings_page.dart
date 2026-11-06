@@ -5,9 +5,15 @@ import 'package:lucide_icons_flutter/lucide_icons.dart';
 import '../../core/layout.dart';
 import '../../core/providers.dart';
 import '../../core/theme.dart';
+import '../../features/discovery/discovery_page.dart';
+import '../../features/duplicates/duplicates_page.dart';
+import '../../features/merge/folder_groups_page.dart';
+import '../../features/merge/merge_jobs_page.dart';
+import 'pages/browse_cache_page.dart';
 import 'pages/cache_settings_page.dart';
 import 'pages/connection_settings_page.dart';
 import 'pages/device_settings_page.dart';
+import 'pages/devices_page.dart';
 import 'pages/exclude_settings_page.dart';
 import 'pages/factors_settings_page.dart';
 import 'pages/playback_settings_page.dart';
@@ -38,7 +44,9 @@ class SettingsPage extends ConsumerWidget {
     );
 
     if (firstRun || !configured) {
-      return ConnectionSettingsPage(embedded: true, firstRun: firstRun);
+      // 未配置时落点是「局域网发现 / 配对页」：启动即自动探测，
+      // 网格选节点 → 核对指纹 → 输密码。与 app.dart 的会话门控一致。
+      return const DiscoveryPage();
     }
 
     return Scaffold(
@@ -58,6 +66,20 @@ class SettingsPage extends ConsumerWidget {
                   title: '后端服务',
                   subtitle: '服务地址、Token、连接测试',
                   page: const ConnectionSettingsPage(),
+                ),
+                _tile(
+                  context,
+                  icon: LucideIcons.radar,
+                  title: '局域网发现',
+                  subtitle: '重新搜索 NAS、核对指纹并重新登录',
+                  page: const DiscoveryPage(immersive: false),
+                ),
+                _tile(
+                  context,
+                  icon: LucideIcons.smartphone,
+                  title: '设备管理',
+                  subtitle: '已登录设备、下线或退出登录',
+                  page: const DevicesPage(),
                 ),
                 _tile(
                   context,
@@ -95,6 +117,28 @@ class SettingsPage extends ConsumerWidget {
                   subtitle: 'α–η 权重、不喜欢硬排除线、出图窗口',
                   page: const FactorsSettingsPage(),
                 ),
+                const SettingsGroupLabel('图库维护'),
+                _tile(
+                  context,
+                  icon: LucideIcons.images,
+                  title: '重复图片',
+                  subtitle: '感知哈希分组、保留建议与「不是重复」排除',
+                  page: const DuplicatesPage(),
+                ),
+                _tile(
+                  context,
+                  icon: LucideIcons.folderSync,
+                  title: '目录聚合与合并',
+                  subtitle: '查出同一套图集的几份拷贝，预览后合成一份',
+                  page: const MergeFolderGroupsPage(),
+                ),
+                _tile(
+                  context,
+                  icon: LucideIcons.listChecks,
+                  title: '合并任务',
+                  subtitle: '合并执行进度、取消与失败清单',
+                  page: const MergeJobsPage(),
+                ),
                 const SettingsGroupLabel('标签与索引'),
                 _tile(
                   context,
@@ -110,6 +154,13 @@ class SettingsPage extends ConsumerWidget {
                   title: '离线缓存',
                   subtitle: '容量上限、是否缓存原图',
                   page: const CacheSettingsPage(),
+                ),
+                _tile(
+                  context,
+                  icon: LucideIcons.memoryStick,
+                  title: '浏览缓存',
+                  subtitle: '磁盘留存（重启仍命中）、内存占用、上限与清理',
+                  page: const BrowseCachePage(),
                 ),
                 _tile(
                   context,

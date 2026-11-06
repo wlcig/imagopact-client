@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import '../models/filter_condition.dart';
 import '../models/image_brief.dart';
+import '_diag.dart';
 import '../models/image_detail.dart';
 import 'api_client.dart';
 
@@ -196,6 +197,12 @@ class GalleryApi {
     );
     final items =
         ((data as Map<String, dynamic>)['items'] as List?) ?? const [];
+    if (items.isNotEmpty) {
+      final first = (items.first as Map).cast<String, dynamic>();
+      // 只看签名 URL 的 host/path（query 里的 sig 是凭据，不打印）。
+      diag('batch.url', 'thumb=${diagUrl(Uri.tryParse(first['thumbnail_url']?.toString() ?? ''))} '
+          'file=${diagUrl(Uri.tryParse(first['file_url']?.toString() ?? ''))}');
+    }
     return [
       for (final raw in items)
         ImageBrief.fromJson((raw as Map).cast<String, dynamic>()),

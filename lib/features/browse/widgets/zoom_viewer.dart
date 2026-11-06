@@ -2,13 +2,16 @@ import 'package:flutter/material.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
 import '../../../core/api_client.dart';
+import '../../../core/gallery_api.dart';
+import '../../../core/media_url.dart';
 import '../../../core/thumb_size.dart';
+import '../../../widgets/signed_media_image.dart';
 
 /// 弹出可缩放的浏览窗口：原图 + 双指缩放 / 双击放大。
 ///
-/// 浏览页与详情页共用：只要给一个图片 id 就行（两边取的都是
-/// `thumb?size=<档位>` 垫底 + `file` 原图，URL 与 provider 一致时跨页也能
-/// 命中内存缓存）。[thumbSize] 由调用方按用户选的轮播清晰度传入。
+/// 浏览页与详情页共用：只要给一个图片 id 就行（v1.72 起媒体走签名 URL，
+/// 调用方手里有 brief / detail 时把 [thumbRef] / [originalRef] 传进来，
+/// 跨页命中内存缓存；没给就由本窗口自己拉一次详情换签名）。
 ///
 /// - 先用**同一档位**的缩略图垫底（上一页刚解码过，内存缓存里就有），
 ///   原图到了直接覆盖，不会先黑一下；
@@ -20,6 +23,9 @@ Future<void> showZoomViewer(
   required ApiClient client,
   int thumbSize = thumbFullSize,
   bool isAnimated = false,
+  bool fullResolution = false,
+  MediaRef? thumbRef,
+  MediaRef? originalRef,
 }) {
   return showDialog<void>(
     context: context,
@@ -29,6 +35,9 @@ Future<void> showZoomViewer(
       client: client,
       thumbSize: thumbSize,
       isAnimated: isAnimated,
+      fullResolution: fullResolution,
+      thumbRef: thumbRef,
+      originalRef: originalRef,
     ),
   );
 }
@@ -39,6 +48,9 @@ class _ZoomViewer extends StatefulWidget {
     required this.client,
     required this.thumbSize,
     required this.isAnimated,
+    required this.fullResolution,
+    this.thumbRef,
+    this.originalRef,
   });
 
   final int imageId;
@@ -47,6 +59,17 @@ class _ZoomViewer extends StatefulWidget {
 
   /// 动图：原图不夹解码尺寸，否则每一帧都会被缩一次（卡顿）。
   final bool isAnimated;
+
+  /// 是否按**原始像素**解码静图（详情页传 true）。
+  ///
+  /// 默认 false：这个窗口也用于浏览页的长按预览，自动轮播时弹一下就走，
+  /// 夹到 [kOriginalDecodeCap] 能省几十 MB；详情页的语义是「看原图」，
+  /// 夹尺寸会让放大后发糊，所以由调用方显式放开。
+  final bool fullResolution;
+
+  /// 调用方已有的签名请求（浏览页传 brief、详情页传 detail 拆出的）。
+  final MediaRef? thumbRef;
+  final MediaRef? originalRef;
 
   @override
   State<_ZoomViewer> createState() => _ZoomViewerState();
@@ -68,13 +91,68 @@ class _ZoomViewerState extends State<_ZoomViewer> {
   /// 否则一张 2560 的解码结果会长期占着 20MB，把后面的缩略图挤出去。
   ImageProvider? _originalProvider;
 
+  /// 当前生效的签名请求：调用方传入或自己拉详情补上。
+  MediaRef? _thumbRef;
+  MediaRef? _originalRef;
+
   static const _doubleTapScale = 2.6;
+
+  @override
+  void initState() {
+    super.initState();
+    _thumbRef = widget.thumbRef;
+    _originalRef = widget.originalRef;
+    if (_thumbRef == null || _originalRef == null) {
+      // 没带 ref（只有 id）：自己拉一次详情拿签名 URL。拿不到就退回
+      // id 直取——老后端可用，v1.72 会 401，由 errorBuilder 呈现。
+      _loadDetail();
+    }
+  }
+
+  Future<void> _loadDetail() async {
+    try {
+      final detail = await GalleryApi(widget.client).detail(widget.imageId);
+      if (!mounted) return;
+      setState(() {
+        _thumbRef = MediaUrls.thumbOfDetail(
+          detail,
+          widget.client,
+          size: widget.thumbSize,
+        );
+        _originalRef = MediaUrls.fileOfDetail(detail, widget.client);
+      });
+    } on Object {
+      if (!mounted) return;
+      setState(() {
+        _thumbRef ??= MediaUrls.thumbById(
+          widget.imageId,
+          widget.client,
+          size: widget.thumbSize,
+        );
+        _originalRef ??= MediaUrls.fileById(widget.imageId, widget.client);
+      });
+    }
+  }
+
+  /// 签名失效：重拉详情换新 URL（同一稳定缓存键内重试，用户无感）。
+  Future<MediaRef?> _refresh(bool original) async {
+    try {
+      final detail = await GalleryApi(widget.client).detail(widget.imageId);
+      return original
+          ? MediaUrls.fileOfDetail(detail, widget.client)
+          : MediaUrls.thumbOfDetail(detail, widget.client, size: widget.thumbSize);
+    } on Object {
+      return null;
+    }
+  }
 
   @override
   void dispose() {
     _transform.dispose();
     final provider = _originalProvider;
-    if (provider != null) {
+    // 原始像素模式下由调用方（详情页）管这份大图的生命周期：它的主图用的
+    // 就是同一个缓存键，这里踢掉会让「关掉放大再点开」重新解码一遍几十 MB。
+    if (provider != null && !widget.fullResolution) {
       PaintingBinding.instance.imageCache.evict(provider);
     }
     super.dispose();
@@ -110,21 +188,25 @@ class _ZoomViewerState extends State<_ZoomViewer> {
 
   /// 原图 provider（只建一次）。
   ///
-  /// 静图把解码尺寸夹到 2560（24MP 原图按原尺寸是 92MB，一张就能把整个
-  /// 图片缓存冲空）；动图不夹——每帧都缩一次的 CPU 开销比省下的内存更贵，
-  /// 会明显掉帧。关闭窗口时按同一个对象从 imageCache 里踢掉。
-  ImageProvider _original(Map<String, String> headers) {
+  /// 默认把静图解码尺寸夹到 2560：这个窗口也用于浏览页的长按预览，弹一下
+  /// 就走，而 24MP 原图按原尺寸是 92MB，一张就能把整个图片缓存冲空。
+  /// [fullResolution] 为 true（详情页）时不夹，按原始像素解码。
+  /// 动图一律不夹——每帧都缩一次的 CPU 开销比省下的内存更贵，会明显掉帧。
+  ImageProvider? _original() {
+    final ref = _originalRef;
+    if (ref == null) return null;
     final cached = _originalProvider;
     if (cached != null) return cached;
-    final uri = widget.client.fileUri(widget.imageId).toString();
-    final ImageProvider provider = widget.isAnimated
-        ? NetworkImage(uri, headers: headers)
-        : ResizeImage(
-            NetworkImage(uri, headers: headers),
-            width: kOriginalDecodeCap,
-          );
-    _originalProvider = provider;
-    return provider;
+    final provider = SignedMediaImage(
+      client: widget.client,
+      ref: ref,
+      onExpired: () => _refresh(true),
+    );
+    final ImageProvider wrapped = widget.isAnimated || widget.fullResolution
+        ? provider
+        : ResizeImage(provider, width: kOriginalDecodeCap);
+    _originalProvider = wrapped;
+    return wrapped;
   }
 
   @override
@@ -132,7 +214,8 @@ class _ZoomViewerState extends State<_ZoomViewer> {
     final size = MediaQuery.sizeOf(context);
     final width = size.width - 28;
     final height = size.height - 28;
-    final headers = widget.client.imageHeaders;
+    final thumbRef = _thumbRef;
+    final original = _original();
 
     return Dialog(
       insetPadding: const EdgeInsets.all(14),
@@ -162,48 +245,48 @@ class _ZoomViewerState extends State<_ZoomViewer> {
                             children: [
                               // 垫底：与浏览页同一档位、同一个 provider 构造函数，
                               // 命中内存缓存时零请求。
-                              Image(
-                                image: browseThumbImage(
-                                  uri: widget.client.thumbUri(
-                                    widget.imageId,
-                                    size: widget.thumbSize,
+                              if (thumbRef != null)
+                                Image(
+                                  image: browseThumbImage(
+                                    ref: thumbRef,
+                                    client: widget.client,
+                                    context: context,
+                                    onExpired: () => _refresh(false),
                                   ),
-                                  headers: headers,
-                                  context: context,
+                                  fit: BoxFit.contain,
+                                  errorBuilder: (context, error, stack) =>
+                                      const SizedBox.shrink(),
                                 ),
-                                fit: BoxFit.contain,
-                                errorBuilder: (context, error, stack) =>
-                                    const SizedBox.shrink(),
-                              ),
                               // 原图：到了就盖上去，缩放时能看清细节。
-                              // 静图把解码尺寸夹到 2560（24MP 原图按原尺寸是 92MB，
-                              // 一张就能把整个图片缓存冲空）；动图不夹——每帧都缩
-                              // 一次的 CPU 开销比省下的内存更贵，会明显掉帧。
-                              Image(
-                                image: _original(headers),
-                                fit: BoxFit.contain,
-                                gaplessPlayback: true,
-                                errorBuilder: (context, error, stack) =>
-                                    const SizedBox.shrink(),
-                                frameBuilder:
-                                    (
-                                      context,
-                                      child,
-                                      frame,
-                                      wasSynchronouslyLoaded,
-                                    ) {
-                                      if (frame != null && !_originalReady) {
-                                        WidgetsBinding.instance
-                                            .addPostFrameCallback((_) {
-                                              if (!mounted) return;
-                                              setState(
-                                                () => _originalReady = true,
-                                              );
-                                            });
-                                      }
-                                      return child;
-                                    },
-                              ),
+                              // 解码尺寸见 `_original()`：默认夹到 2560（浏览页
+                              // 长按预览，弹一下就走），详情页放开到原始像素。
+                              if (original != null)
+                                Image(
+                                  image: original,
+                                  fit: BoxFit.contain,
+                                  gaplessPlayback: true,
+                                  filterQuality: FilterQuality.medium,
+                                  errorBuilder: (context, error, stack) =>
+                                      const SizedBox.shrink(),
+                                  frameBuilder:
+                                      (
+                                        context,
+                                        child,
+                                        frame,
+                                        wasSynchronouslyLoaded,
+                                      ) {
+                                        if (frame != null && !_originalReady) {
+                                          WidgetsBinding.instance
+                                              .addPostFrameCallback((_) {
+                                                if (!mounted) return;
+                                                setState(
+                                                  () => _originalReady = true,
+                                                );
+                                              });
+                                        }
+                                        return child;
+                                      },
+                                ),
                             ],
                           ),
                         ),

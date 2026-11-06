@@ -9,6 +9,7 @@ import '../../core/api_client.dart';
 import '../../core/app_settings.dart';
 import '../../core/feedback.dart';
 import '../../core/gallery_api.dart';
+import '../../core/media_url.dart';
 import '../../core/orientation_match.dart';
 import '../../core/providers.dart';
 import '../../core/theme.dart';
@@ -16,6 +17,7 @@ import '../../core/thumb_size.dart';
 import '../../models/image_brief.dart';
 import '../../widgets/brand_loading.dart';
 import '../detail/image_detail_page.dart';
+import '../discovery/discovery_page.dart';
 import '../search/search_page.dart';
 import 'browse_controller.dart';
 import 'widgets/add_to_collection.dart';
@@ -35,6 +37,13 @@ const Key lockBadgeKey = ValueKey('browse-lock-badge');
 
 /// 底部一排操作按钮之间的水平间距（五者相同，整体居中）。
 const double _actionGap = 30;
+
+/// 「不喜欢」点亮后在照片上的颜色。
+///
+/// 只替换了浏览页这一颗按钮：全局 [AppColors.dislike] 是给浅色界面用的灰紫，
+/// 压在照片上点亮后只是一团灰，分不出跟没点亮。这里用主色系的亮紫，
+/// 32% 的圆底 + 同色图标在深色画面上能看清，也跟淡紫主题连得上。
+const Color _dislikeLit = Color(0xFFB79AF0);
 
 class BrowsePage extends ConsumerStatefulWidget {
   const BrowsePage({
@@ -150,6 +159,11 @@ class _BrowsePageState extends ConsumerState<BrowsePage>
     // 设置变化（改间隔 / 换方向模式）在这里承接；连接相关字段变了
     // 通常伴随外壳按新 client 重建页面，这里只是同帧兜底。
     ref.listenManual(appSettingsProvider, _onSettingsChanged);
+    // v1.72 媒体签名 5 分钟有效：保鲜轮到就按当前 ids 重拉元数据换新 URL。
+    // 缓存键稳定（与签名无关），已解码的图不受影响，只是新加载用新 URL。
+    ref.listenManual(mediaEpochProvider, (prev, next) {
+      if (prev != next) unawaited(_controller.refreshMediaUrls());
+    });
     _controller = _createController();
     _probeHealth();
     if (widget.active) {
@@ -244,6 +258,12 @@ class _BrowsePageState extends ConsumerState<BrowsePage>
     api: _api,
     deviceId: ref.read(appSettingsProvider).deviceId,
   );
+
+  /// 错误态的「重新发现」：直接进配对页，人工挑节点重连。
+  Future<void> _openRediscovery() async {
+    await Navigator.of(context)
+        .push(MaterialPageRoute<void>(builder: (_) => const DiscoveryPage()));
+  }
 
   /// 把当前这张图的反馈从服务端灌进共享状态（`GET /api/images/:id`），
   /// 这样收藏 / 不喜欢按钮反映的是真实状态，而不是永远显示「未标记」。
@@ -562,7 +582,6 @@ class _BrowsePageState extends ConsumerState<BrowsePage>
   /// 顺手把下一批要回来（不是等播到最后一张才取），流才真的连续。
   void _precache(int index) {
     if (!mounted) return;
-    final headers = _client.imageHeaders;
     final items = _controller.items;
     // 档位必须与 PhotoStage 显示时一致：`browseThumbImage` 把解码尺寸也编进
     // 缓存键，两边不同就是两份缓存（预取不仅白做，还多占一份内存）。
@@ -580,18 +599,42 @@ class _BrowsePageState extends ConsumerState<BrowsePage>
       final brief = items[target];
       precacheImage(
         browseDisplayImage(
-          thumbUri: _client.thumbUri(brief.id, size: size),
-          originalUri: _client.fileUri(brief.id),
+          thumbRef: MediaUrls.thumbOf(brief, _client, size: size),
+          originalRef: MediaUrls.fileOf(brief, _client),
           // 动图预取的也是原图：给它预取缩略图等于缓存一份用不上的首帧。
           isAnimated: brief.isAnimated,
-          headers: headers,
+          client: _client,
           context: context,
+          // 预取撞 401 就地刷新：控制器按当前 ids 重拉元数据换新签名。
+          onExpired: () => _refreshMediaRef(
+            brief.id,
+            size: size,
+            original: brief.isAnimated,
+          ),
         ),
         context,
         // 预取失败不影响主流程（正式渲染时由 errorBuilder 兜底）。
         onError: (error, stack) {},
       );
     }
+  }
+
+  /// 签名失效时按当前控制器数据换新 URL（同一稳定缓存键内重试）。
+  Future<MediaRef?> _refreshMediaRef(
+    int imageId, {
+    required int size,
+    required bool original,
+  }) async {
+    await _controller.refreshMediaUrls();
+    if (!mounted) return null;
+    for (final brief in _controller.items) {
+      if (brief.id == imageId) {
+        return original
+            ? MediaUrls.fileOf(brief, _client)
+            : MediaUrls.thumbOf(brief, _client, size: size);
+      }
+    }
+    return null;
   }
 
   /// 补下一批（预取窗口越界 + 尾页都会走这里）。
@@ -610,16 +653,20 @@ class _BrowsePageState extends ConsumerState<BrowsePage>
   /// 「浏览」：弹出可缩放的窗口看原图（窗口开着时暂停自动换图）。
   Future<void> _openZoom(ImageBrief brief) async {
     _rotateTimer?.cancel();
+    final thumbSize = browseThumbSize(
+      context,
+      ref.read(appSettingsProvider).browseThumbLevel,
+    );
     await showZoomViewer(
       context,
       imageId: brief.id,
       client: _client,
       // 与浏览页取同一档位，垫底图才能命中已经解码好的那份。
-      thumbSize: browseThumbSize(
-        context,
-        ref.read(appSettingsProvider).browseThumbLevel,
-      ),
+      thumbSize: thumbSize,
       isAnimated: brief.isAnimated,
+      // v1.72：直接复用 brief 里的签名 URL，缓存键与浏览页一致。
+      thumbRef: MediaUrls.thumbOf(brief, _client, size: thumbSize),
+      originalRef: MediaUrls.fileOf(brief, _client),
     );
     if (!mounted) return;
     _scheduleRotation();
@@ -684,6 +731,7 @@ class _BrowsePageState extends ConsumerState<BrowsePage>
               controller: _controller,
               healthy: _healthy,
               onOpenSettings: widget.onOpenSettings,
+              onRediscover: _openRediscovery,
             );
           }
           final index = _safeIndex;
@@ -1143,7 +1191,7 @@ class _Chrome extends ConsumerWidget {
                             label: feedback == FeedbackType.dislike
                                 ? '取消不喜欢'
                                 : '不喜欢',
-                            color: AppColors.dislike,
+                            color: _dislikeLit,
                             active: feedback == FeedbackType.dislike,
                             onPressed: onDislike,
                           ),
@@ -1380,11 +1428,13 @@ class _FullScreenStatus extends StatelessWidget {
     required this.controller,
     required this.healthy,
     required this.onOpenSettings,
+    required this.onRediscover,
   });
 
   final BrowseController controller;
   final bool? healthy;
   final VoidCallback onOpenSettings;
+  final VoidCallback onRediscover;
 
   @override
   Widget build(BuildContext context) {
@@ -1398,12 +1448,15 @@ class _FullScreenStatus extends StatelessWidget {
 
     final Widget body;
     if (error != null) {
+      // 网络错误才给「重新发现」：换 IP 的场景值得去配对页人工挑节点，
+      // 业务错误（500 等）重试/看日志才有意义。
       body = _Hint(
         icon: LucideIcons.cloudOff,
         title: error.isNetworkIssue ? '无法连接后端服务' : '取图失败（${error.code}）',
         message: error.message,
         onRetry: controller.loadMore,
         onOpenSettings: onOpenSettings,
+        onRediscover: error.isNetworkIssue ? onRediscover : null,
       );
     } else {
       body = _Hint(
@@ -1425,6 +1478,7 @@ class _Hint extends StatelessWidget {
     required this.message,
     required this.onRetry,
     required this.onOpenSettings,
+    this.onRediscover,
   });
 
   final IconData icon;
@@ -1432,6 +1486,9 @@ class _Hint extends StatelessWidget {
   final String message;
   final VoidCallback onRetry;
   final VoidCallback onOpenSettings;
+
+  /// 非 null 时显示「重新发现」按钮（仅网络错误场景传入）。
+  final VoidCallback? onRediscover;
 
   @override
   Widget build(BuildContext context) {
@@ -1467,6 +1524,17 @@ class _Hint extends StatelessWidget {
                 icon: const Icon(LucideIcons.refreshCw),
                 label: const Text('重试'),
               ),
+              if (onRediscover != null)
+                OutlinedButton.icon(
+                  onPressed: onRediscover,
+                  icon: const Icon(LucideIcons.radar),
+                  label: const Text('重新发现'),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: Colors.white,
+                    backgroundColor: Colors.transparent,
+                    side: const BorderSide(color: Colors.white38),
+                  ),
+                ),
               OutlinedButton.icon(
                 onPressed: onOpenSettings,
                 icon: const Icon(LucideIcons.slidersHorizontal),

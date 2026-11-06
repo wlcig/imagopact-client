@@ -1,11 +1,15 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hive_ce_flutter/hive_flutter.dart';
+import 'package:path_provider/path_provider.dart';
 
 import 'app.dart';
 import 'core/app_settings.dart';
+import 'core/image_cache.dart';
+import 'core/media_disk_cache.dart';
 import 'core/providers.dart';
 import 'core/schedule.dart';
 import 'core/theme.dart';
@@ -45,19 +49,14 @@ void main() {
 
 /// 全局图片缓存上限 + 内存压力处理。
 ///
-/// Flutter 默认是 100MB / 1000 项。浏览页 1600 档单张解码约 7MB，也就是说
-/// 只装得下十几张；一次进详情页（原图更大）就能把它整个冲空，之后翻页
-/// 每张都要重新下载解码。这里收到 64MB —— 配合详情页/缩放窗把原图夹到
-/// 2560、标签与图集网格按格子宽度解码，单张都小了一个量级，64MB 反而更耐用。
+/// 浏览页 1600 档单张解码约 7MB，Flutter 默认 100MB 只装得下十几张；一次进
+/// 详情页（原图更大）就能把它整个冲空，之后翻页每张都要重新下载解码。
+/// 因此默认收到 64MB，并允许用户在「设置 → 浏览缓存」里改（落盘后在这里生效）。
 ///
 /// 内存压力回调必须挂在**根级**：原来只在浏览页注册，用户在标签页 / 图集页
 /// 遇到内存压力时，那些页面解码出来的大图不会被释放。
 void _configureImageCache() {
-  final cache = PaintingBinding.instance.imageCache;
-  cache.maximumSizeBytes = 64 << 20;
-  // 项数上限只约束小图；大图由字节上限管。压低项数避免缓存被大量
-  // 几十 KB 的碎图占满索引位，把真正要复用的图挤出去。
-  cache.maximumSize = 120;
+  applyImageCacheLimit(kImageCacheDefaultMb);
   WidgetsBinding.instance.addObserver(const _ImageCachePressureReliever());
 }
 
@@ -94,7 +93,31 @@ Future<Bootstrap> _bootstrap() async {
   }
 
   final (settings, schedule) = await (_openSettings(), _openSchedule()).wait;
+  await _openMediaDiskCache(settings.settings);
   return Bootstrap(settings: settings, schedule: schedule);
+}
+
+/// 装配图片字节的磁盘缓存。
+///
+/// 目录在应用私有区（`getApplicationSupportDirectory()/media_cache`），
+/// 卸载即清，不进用户相册。索引扫描（`init()`）**不 await**：上万次 stat
+/// 会把首屏拖慢几百毫秒，而扫描未完成时读写本就可用，只是占用量暂时偏小。
+///
+/// 失败时保持 `instance == null`，展示层退回纯网络路径——缓存是优化，
+/// 不是可用性前提。
+Future<void> _openMediaDiskCache(AppSettings settings) async {
+  try {
+    final support = await getApplicationSupportDirectory();
+    final cache = MediaDiskCache(
+      dir: Directory('${support.path}/media_cache'),
+      limitBytes: settings.mediaDiskCacheLimitMb * 1024 * 1024,
+      cacheOriginals: settings.mediaDiskCacheOriginals,
+    );
+    MediaDiskCache.instance = cache;
+    unawaited(cache.init());
+  } on Object catch (error) {
+    debugPrint('图片磁盘缓存不可用，退回纯内存：$error');
+  }
 }
 
 Future<SettingsStore> _openSettings() async {
@@ -135,6 +158,9 @@ class _BootstrapGateState extends State<BootstrapGate> {
     // _bootstrap 内部已逐段兜底，这里的 onError 只是最后一道保险。
     widget.bootstrap.then<void>(
       (value) {
+        // 本地配置就绪后立刻套上用户选过的上限：启动时先按默认值建缓存，
+        // 这里覆盖掉，避免「设置里改成 128MB，重启又回到 64MB」。
+        applyImageCacheLimit(value.settings.settings.imageCacheLimitMb);
         if (mounted) setState(() => _ready = value);
       },
       onError: (Object error, StackTrace stack) {

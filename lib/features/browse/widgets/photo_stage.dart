@@ -1,14 +1,16 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:lucide_icons_flutter/lucide_icons.dart';
 
 import '../../../core/api_client.dart';
+import '../../../core/gallery_api.dart';
+import '../../../core/media_url.dart';
 import '../../../core/theme.dart';
 import '../../../core/thumb_size.dart';
 import '../../../models/image_brief.dart';
 import '../../../widgets/brand_loading.dart';
-
-import 'package:lucide_icons_flutter/lucide_icons.dart';
+import '../../../widgets/signed_media_image.dart';
 
 /// 全屏出图舞台：封面铺满整屏（cover），低清缩略图铺底 + 高清缩略图叠加。
 /// 手势：点按显隐界面、双击收藏 / 取消收藏、长按详情；
@@ -148,8 +150,19 @@ class _PhotoStageState extends State<PhotoStage> {
 
   @override
   Widget build(BuildContext context) {
-    final headers = widget.client.imageHeaders;
-    final id = widget.brief.id;
+    // v1.72：媒体走签名 URL（5 分钟绑设备）。URL 过期时 _refreshRef
+    // 重拉详情换新 URL，在同一个稳定缓存键内重试——缓存不失效、用户无感。
+    final backdropRef = MediaUrls.thumbOf(
+      widget.brief,
+      widget.client,
+      size: thumbBackdropSize,
+    );
+    final sharpThumbRef = MediaUrls.thumbOf(
+      widget.brief,
+      widget.client,
+      size: widget.thumbSize,
+    );
+    final originalRef = MediaUrls.fileOf(widget.brief, widget.client);
 
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
@@ -186,18 +199,21 @@ class _PhotoStageState extends State<PhotoStage> {
           if (!_sharpReady)
             _LoadingBackdrop(
               key: const ValueKey('browse-backdrop'),
-              uri: widget.client.thumbUri(id, size: thumbBackdropSize),
-              headers: headers,
+              ref: backdropRef,
+              client: widget.client,
+              onExpired: () => _refreshRef(size: thumbBackdropSize, original: false),
               onReady: _markBackdropReady,
             ),
           // 高清：按设置档位取图（够清晰又不至于过大），cover 铺满整屏。
           // 动图（GIF / 动图 WebP）改走原图，缩略图只有首帧、放上来不会动。
           _RemoteImage(
             key: const ValueKey('browse-sharp'),
-            uri: widget.client.thumbUri(id, size: widget.thumbSize),
-            originalUri: widget.client.fileUri(id),
+            thumbRef: sharpThumbRef,
+            originalRef: originalRef,
             isAnimated: widget.brief.isAnimated,
-            headers: headers,
+            client: widget.client,
+            onExpired: (original) =>
+                _refreshRef(size: widget.thumbSize, original: original),
             fit: BoxFit.cover,
             onFrameReady: _markSharpReady,
           ),
@@ -205,19 +221,35 @@ class _PhotoStageState extends State<PhotoStage> {
       ),
     );
   }
+
+  /// 签名失效时重拉详情换新 URL（`GET /api/images/:id` 的 detail 同样带签名）。
+  Future<MediaRef?> _refreshRef({required int size, required bool original}) async {
+    try {
+      final detail = await GalleryApi(widget.client).detail(widget.brief.id);
+      return original
+          ? MediaUrls.fileOfDetail(detail, widget.client)
+          : MediaUrls.thumbOfDetail(detail, widget.client, size: size);
+    } on Object {
+      return null;
+    }
+  }
 }
 
 /// 加载期的整屏底图：小图双线性放大压暗，够糊且几乎不占光栅。
 class _LoadingBackdrop extends StatefulWidget {
   const _LoadingBackdrop({
     super.key,
-    required this.uri,
-    required this.headers,
+    required this.ref,
+    required this.client,
+    this.onExpired,
     this.onReady,
   });
 
-  final Uri uri;
-  final Map<String, String> headers;
+  final MediaRef ref;
+  final ApiClient client;
+
+  /// 签名失效时换新 URL（v1.72）。
+  final Future<MediaRef?> Function()? onExpired;
 
   /// 底图首帧画出来时回调（失败不算——深色占位不算「有内容」，
   /// 揭开等待版式仍是黑的，交给高清图的失败态来撤）。
@@ -248,9 +280,12 @@ class _LoadingBackdropState extends State<_LoadingBackdrop> {
     return Stack(
       fit: StackFit.expand,
       children: [
-        Image.network(
-          widget.uri.toString(),
-          headers: widget.headers,
+        Image(
+          image: SignedMediaImage(
+            client: widget.client,
+            ref: widget.ref,
+            onExpired: widget.onExpired,
+          ),
           fit: BoxFit.cover,
           filterQuality: FilterQuality.low,
           // 底图拿不到就留空，露出下面的淡紫兜底 + 加载指示；
@@ -270,24 +305,29 @@ class _LoadingBackdropState extends State<_LoadingBackdrop> {
 class _RemoteImage extends StatefulWidget {
   const _RemoteImage({
     super.key,
-    required this.uri,
-    required this.originalUri,
+    required this.thumbRef,
+    required this.originalRef,
     required this.isAnimated,
-    required this.headers,
+    required this.client,
+    this.onExpired,
     required this.fit,
     this.onFrameReady,
   });
 
-  /// 缩略图地址（静图用）。
-  final Uri uri;
+  /// 缩略图请求（静图用；含稳定缓存键）。
+  final MediaRef thumbRef;
 
-  /// 原图地址（动图用；`/file` 才会回完整动图）。
-  final Uri originalUri;
+  /// 原图请求（动图用；`/file` 才会回完整动图）。
+  final MediaRef originalRef;
 
   /// 动图：走原图且不夹解码尺寸，否则每一帧都会被缩一次。
   final bool isAnimated;
 
-  final Map<String, String> headers;
+  final ApiClient client;
+
+  /// 签名失效时换新 URL；`original` 区分缩略图 / 原图各自刷新。
+  final Future<MediaRef?> Function(bool original)? onExpired;
+
   final BoxFit fit;
 
   /// 首帧（含缓存直出）画出来时回调，用来摘底图 / 撤等待版式。
@@ -314,11 +354,15 @@ class _RemoteImageState extends State<_RemoteImage> {
         curve: Curves.easeOut,
         child: Image(
           image: browseDisplayImage(
-            thumbUri: widget.uri,
-            originalUri: widget.originalUri,
+            thumbRef: widget.thumbRef,
+            originalRef: widget.originalRef,
             isAnimated: widget.isAnimated,
-            headers: widget.headers,
+            client: widget.client,
             context: context,
+            // await 掉 `?.call` 的 null 传播：外层要求返回 Future<MediaRef?>，
+            // 不 await 的话闭包返回类型是 Future<MediaRef?>?。
+            onExpired: () async =>
+                await widget.onExpired?.call(widget.isAnimated),
           ),
           fit: widget.fit,
           gaplessPlayback: true,

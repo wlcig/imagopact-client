@@ -102,6 +102,8 @@ class ImageDetail {
     this.lastError,
     this.palette = const [],
     this.tags = const [],
+    this.thumbnailUrl,
+    this.fileUrl,
   });
 
   final int id;
@@ -137,6 +139,12 @@ class ImageDetail {
   final String? lastError;
   final List<PaletteColor> palette;
   final List<ImageTag> tags;
+
+  /// v1.72 签名缩略图 URL（5 分钟绑设备）；老后端 / 免鉴权为 null。
+  final String? thumbnailUrl;
+
+  /// v1.72 签名原图 URL；老后端 / 免鉴权为 null。
+  final String? fileUrl;
 
   double get aspectRatio => height == 0 ? 1 : width / height;
 
@@ -200,6 +208,8 @@ class ImageDetail {
     lastError: lastError,
     palette: palette,
     tags: tags ?? this.tags,
+    thumbnailUrl: thumbnailUrl,
+    fileUrl: fileUrl,
   );
 
   factory ImageDetail.fromJson(Map<String, dynamic> json) {
@@ -245,6 +255,8 @@ class ImageDetail {
       tags: ((json['tags'] as List?) ?? const [])
           .map((e) => ImageTag.fromJson((e as Map).cast<String, dynamic>()))
           .toList(),
+      thumbnailUrl: (json['thumbnail_url'] as String?)?.trim(),
+      fileUrl: (json['file_url'] as String?)?.trim(),
     );
   }
 

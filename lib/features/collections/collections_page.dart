@@ -11,6 +11,7 @@ import '../../core/theme.dart';
 import '../../core/thumb_size.dart';
 import '../../models/collection.dart';
 import '../../models/filter_condition.dart';
+import '../../widgets/id_thumb.dart';
 import '../common/text_prompt_dialog.dart';
 import 'collection_detail_page.dart';
 
@@ -796,12 +797,12 @@ class _CollectionCard extends StatelessWidget {
               160,
               1200,
             );
-            return Image.network(
-              client.thumbUri(id, size: thumbGridSize).toString(),
-              headers: client.imageHeaders,
-              fit: BoxFit.cover,
-              gaplessPlayback: true,
-              cacheWidth: cacheWidth,
+            // v1.72：封面只有 id，由 IdThumb 拉一次详情换签名 URL。
+            return IdThumb(
+              imageId: id,
+              client: client,
+              size: thumbGridSize,
+              decodeWidth: cacheWidth,
               errorBuilder: (context, error, stack) =>
                   const _CoverPlaceholder(),
             );

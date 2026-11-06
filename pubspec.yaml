@@ -35,13 +35,24 @@ dependencies:
   # Use with the CupertinoIcons class for iOS style icons.
   cupertino_icons: ^1.0.8
   http: ^1.6.0
+  # SPKI 指纹：SHA-256(X.509 SubjectPublicKeyInfo)，局域网自签证书 pinning 用。
+  crypto: ^3.0.7
+  # mDNS / DNS-SD 浏览 `_imagopact._tcp.local.`（局域网自动发现）。
+  multicast_dns: ^0.3.3+1
   hive_ce: ^2.22.0
   hive_ce_flutter: ^2.5.0
+  # 应用私有目录：图片字节的磁盘缓存落在这里（不是 Hive，见 core/media_disk_cache.dart）。
+  path_provider: ^2.1.6
   flutter_secure_storage: ^11.2.0
   wakelock_plus: ^1.8.1
   image_picker: ^1.2.4
   flutter_riverpod: ^3.4.3
+  # 可注入时钟：widget 测试里 fake_async 只 patch clock.now()，
+  # 不 patch DateTime.now()——超时窗口类逻辑必须走它才可测。
+  clock: ^1.1.2
   lucide_icons_flutter: ^4.0.0
+  # 取图期间的占位动画（assets/lottie/loader_cat.lottie，dotLottie 格式）。
+  lottie: ^3.4.0
 dev_dependencies:
   flutter_test:
     sdk: flutter
@@ -63,6 +74,10 @@ flutter:
   # included with your application, so that you can use the icons in
   # the material Icons class.
   uses-material-design: true
+
+  # 加载占位动画（dotLottie）：网格 / 详情页取图期间的猫咪动效。
+  assets:
+    - assets/lottie/loader_cat.lottie
 
   # To add assets to your application, add an assets section, like this:
   # assets:

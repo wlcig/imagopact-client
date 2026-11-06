@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:clock/clock.dart';
 
 import '../../core/api_client.dart';
 import '../../core/keyboard.dart';
@@ -10,6 +11,7 @@ import '../../core/system_api.dart';
 import '../../core/theme.dart';
 import '../../models/scan.dart';
 import '../../models/task.dart';
+import '../../widgets/pager_bar.dart';
 
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
@@ -54,6 +56,7 @@ class _IndexingPageState extends ConsumerState<IndexingPage>
   static const int _failurePageSize = 10;
 
   TaskType? _failureType;
+
   TaskFailureSummary _failureSummary = const TaskFailureSummary();
   List<TaskFailure> _failures = const [];
 
@@ -70,6 +73,44 @@ class _IndexingPageState extends ConsumerState<IndexingPage>
   /// 失败明细的代际：切类型 / 重置分页时 +1，用来丢弃在途的旧响应。
   int _failureGen = 0;
   int? _failureInFlightGen;
+
+  // ---------------- 未入库文件 ----------------
+  /// 最近一次**已结束**扫描任务里「扫到但未能入库」的文件明细。
+  ///
+  /// 走便捷入口 `GET /api/scan/skipped`（v1.72.18）：后端自己挑最近一次
+  /// 非 running 的任务——运行中任务的明细还在陆续写入，拿它当答案只会
+  /// 得到半成品，所以不再由客户端从任务列表里挑 id。
+  static const int _skippedPageSize = 10;
+
+  /// 明细所属的扫描任务 id（响应带回）；0 表示还没有任何扫描历史。
+  int _skippedJobId = 0;
+
+  /// 该任务的状态标签（success / cancelled / failed）。
+  String _skippedJobStatus = '';
+
+  /// 计数有、明细没有：任务跑在明细功能（v1.72.13）之前的版本上。
+  bool _skippedDetailIncomplete = false;
+  List<ScanSkippedFile> _skippedFiles = const [];
+  int _skippedPage = 0;
+  int _skippedTotal = 0;
+
+  /// 任务的 skipped_count（计数永远准确；与 total 的差值即未留痕部分）。
+  int _skippedCount = 0;
+  bool _skippedTruncated = false;
+  bool _skippedLoading = false;
+  ApiException? _skippedError;
+
+  /// 接口只给「下一页」游标，回看上一页要自己记每页入口游标。
+  final List<String?> _skippedCursors = [null];
+
+  /// 在途响应的代际：任务切换 / 重置分页时 +1。
+  int _skippedGen = 0;
+  int? _skippedInFlightGen;
+
+  bool get _skippedHasPrev => _skippedPage > 0;
+
+  bool get _skippedHasNext =>
+      (_skippedPage + 1) * _skippedPageSize < _skippedTotal;
 
   bool get _failureHasPrev => _failurePage > 0;
 
@@ -90,10 +131,31 @@ class _IndexingPageState extends ConsumerState<IndexingPage>
   /// 期间 `/api/scan/status` 仍是 busy，按钮若照旧可点就会让人反复点。
   bool _cancelRequested = false;
 
+  /// 本地「取消中」的开始时刻。配合 [_cancelConfirmWindow] 做超时兜底，
+  /// 避免请求没送达后端时（网络异常 / 后端挂了）按钮被永久锁死。
+  DateTime? _cancelRequestedAt;
+
+  /// 本地取消标记的确认窗口：后端真收到取消的话，任务列表的
+  /// `cancel_requested` 会在一两轮轮询内出现（取消请求本身 6s 超时 +
+  /// 轮询 3s，留足余量）。超窗仍未见 → 判定请求未送达，恢复操作按钮。
+  static const _cancelConfirmWindow = Duration(seconds: 15);
+
   /// 取消是否正在生效：本地标记，或任务列表里已有 `cancel_requested`。
   bool get _cancelling =>
       _cancelRequested ||
       _jobs.any((job) => job.running && job.cancelRequested);
+
+  /// 后端是否已确认收到取消（任务列表里可见）。
+  bool get _backendCancelling =>
+      _jobs.any((job) => job.running && job.cancelRequested);
+
+  /// 本地「取消中」是否已超窗仍未获后端确认。
+  bool get _cancelTimedOut {
+    if (!_cancelRequested || _backendCancelling) return false;
+    final at = _cancelRequestedAt;
+    if (at == null) return false;
+    return clock.now().difference(at) > _cancelConfirmWindow;
+  }
 
   static const _pollInterval = Duration(seconds: 3);
 
@@ -176,13 +238,29 @@ class _IndexingPageState extends ConsumerState<IndexingPage>
       ]);
       if (!mounted) return;
       final status = values[0] as ScanStatus;
+      var cancelExpired = false;
       setState(() {
         _status = status;
         _jobs = values[1] as List<ScanJob>;
         _processJobs = values[2] as List<ProcessJob>;
         // 任务真的停下（完成 / 取消生效）→ 清掉「取消中」。
-        if (!status.busy) _cancelRequested = false;
+        if (!status.busy) {
+          _cancelRequested = false;
+          _cancelRequestedAt = null;
+        }
+        // 超窗兜底：本地标记迟迟没等来后端 cancel_requested，多半是
+        // 请求没送达（网络异常 / 后端没跑起来）。恢复按钮让用户能重试，
+        // 而不是永远盯着「取消中…」。后端已确认（_backendCancelling）则
+        // 不受窗口限制——那是在等当前批次跑完，属正常等待。
+        if (_cancelTimedOut) {
+          _cancelRequested = false;
+          _cancelRequestedAt = null;
+          cancelExpired = true;
+        }
       });
+      if (cancelExpired) {
+        _snack('取消请求未生效（后端未确认），已恢复操作，可重试取消', error: true);
+      }
       // 失败明细不再每轮补拉：原来用 `_failures.isEmpty` 当条件，没有失败时
       // 它永远是空 —— 于是每 3 秒多打一个永不变的请求。现在只在
       // 「busy 由 true 翻 false」那一拍统一补齐（含根目录统计）。
@@ -190,6 +268,14 @@ class _IndexingPageState extends ConsumerState<IndexingPage>
     } on Object {
       // 轮询失败保持上一次状态，避免界面闪烁。这里连解析错误一起吞：
       // 静默刷新不该因为字段形状变化把异常抛到 zone 里。
+      // 但「取消中」不能被网络故障无限期锁住：超窗即恢复操作。
+      if (mounted && _cancelTimedOut) {
+        setState(() {
+          _cancelRequested = false;
+          _cancelRequestedAt = null;
+        });
+        _snack('网络异常，取消请求未确认，已恢复操作，可重试', error: true);
+      }
     } finally {
       _refreshing = false;
     }
@@ -199,9 +285,10 @@ class _IndexingPageState extends ConsumerState<IndexingPage>
   Future<void> _afterTaskStopped() async {
     await _refreshRoots();
     if (!mounted) return;
-    // 这一轮可能新增了失败图片，重置到第一页重新取摘要。
+    // 这一轮可能新增了失败图片 / 未入库文件，重置到第一页重新取。
     _resetFailures();
     await _loadFailurePage(0, quiet: true);
+    await _syncSkippedFiles(quiet: true);
   }
 
   // ---------------- 加载 / 刷新 ----------------
@@ -235,6 +322,7 @@ class _IndexingPageState extends ConsumerState<IndexingPage>
       });
       _resetFailures();
       unawaited(_loadFailurePage(0, quiet: true));
+      unawaited(_syncSkippedFiles(quiet: true));
     } on ApiException catch (e) {
       if (!mounted) return;
       if (_status == null) {
@@ -281,6 +369,7 @@ class _IndexingPageState extends ConsumerState<IndexingPage>
       _actionBusy = true;
       // 新任务开始，上一次的「取消中」不再适用。
       _cancelRequested = false;
+      _cancelRequestedAt = null;
     });
     try {
       await _api.triggerScan(rootId: rootId);
@@ -298,25 +387,36 @@ class _IndexingPageState extends ConsumerState<IndexingPage>
   Future<void> _cancelScan() async {
     final ok = await _confirm(
       title: '取消当前扫描？',
-      message: '已索引内容会保留，再次触发即断点续跑。',
+      message: '已索引内容会保留，再次触发即断点续跑。'
+          '当前批次正在处理的图片会先跑完，其余批次不再开始。',
       confirmText: '取消扫描',
       danger: true,
     );
     if (ok != true || !mounted) return;
-    setState(() => _actionBusy = true);
+    // 乐观切换 + 请求放到后台：`/api/scan/cancel` 只置取消标志，
+    // 后端要等当前批次处理完才真正退出——接口本身可能迟迟不返回。
+    // 原来 await 这个请求会把整页按钮（触发 / 刷新 / 根目录操作）一起锁住，
+    // 用户只能盯着「取消中…」等后端跑完，正是「取消要等处理完」的由来。
+    setState(() {
+      _cancelRequested = true;
+      _cancelRequestedAt = clock.now();
+    });
+    _snack('已提交取消请求，当前批次跑完即停');
+    unawaited(_sendCancel());
+  }
+
+  /// 真正把取消请求发出去；不阻塞界面，结果只影响提示文案。
+  Future<void> _sendCancel() async {
     try {
-      await _api.cancelScan();
+      // 单独给 6 秒上限：取消是「尽力而为」的写操作，比默认 12 秒更短，
+      // 超时也要继续看轮询——请求可能已经到达，只是后端还没停止。
+      await _api.cancelScan().timeout(const Duration(seconds: 6));
+    } on Object {
       if (!mounted) return;
-      // 乐观标记：接口只保证「收到取消请求」，真正停下要等当前这批处理完。
-      setState(() => _cancelRequested = true);
-      _snack('已请求取消扫描，正在停止…');
-      await _refreshLive();
-    } on ApiException catch (e) {
-      if (!mounted) return;
-      _snack('取消失败：${e.display}', error: true);
-    } finally {
-      if (mounted) setState(() => _actionBusy = false);
+      _snack('取消请求未收到确认（超时或网络异常），仍在等后端停止', error: true);
     }
+    if (!mounted) return;
+    await _refreshLive();
   }
 
   Future<void> _toggleRoot(ScanRoot root, bool value) async {
@@ -346,6 +446,8 @@ class _IndexingPageState extends ConsumerState<IndexingPage>
         displayName: result.displayName.isEmpty ? null : result.displayName,
         recursive: result.recursive,
         includeHidden: result.includeHidden,
+        enabled: result.enabled,
+        excludePatterns: result.excludePatterns,
       );
       if (!mounted) return;
       _snack('已添加根目录');
@@ -569,6 +671,8 @@ class _IndexingPageState extends ConsumerState<IndexingPage>
           const SizedBox(height: 18),
           _failuresCard(),
           const SizedBox(height: 18),
+          _skippedFilesCard(),
+          const SizedBox(height: 18),
           _rootsCard(),
           const SizedBox(height: 18),
           _jobsCard(),
@@ -621,6 +725,10 @@ class _IndexingPageState extends ConsumerState<IndexingPage>
                           '最近任务 #${latest.id} · ${latest.stageLabel}',
                         if (status.elapsedSeconds != null)
                           '已用 ${_formatDuration(status.elapsedSeconds!)}',
+                        // 处理阶段自己的耗时（后端 processing.elapsed_seconds）：
+                        // 扫描 + 处理是两段，混成「已用」看不出卡在哪一段。
+                        if (status.processingElapsedSeconds != null)
+                          '其中处理 ${_formatDuration(status.processingElapsedSeconds!)}',
                         if (status.etaSeconds != null)
                           '预计剩余 ${_formatDuration(status.etaSeconds!)}',
                         '更新于 ${_formatRelative(status.updatedAt)}',
@@ -688,6 +796,17 @@ class _IndexingPageState extends ConsumerState<IndexingPage>
     );
     return _Card(
       title: '分阶段进度',
+      // 后端 `processing.total`（本次处理总数）：四段进度都以它为分母，
+      // 摆在标题旁比塞进每行 detail 更省高度。
+      trailing: status.processingTotalCount > 0
+          ? Text(
+              '处理总数 ${status.processingTotalCount} 张',
+              style: const TextStyle(
+                fontSize: 11.5,
+                color: AppColors.textTertiary,
+              ),
+            )
+          : null,
       child: Column(
         children: [
           _PhaseRow(
@@ -700,6 +819,10 @@ class _IndexingPageState extends ConsumerState<IndexingPage>
           ),
           const Divider(height: 1),
           _counterRow(LucideIcons.palette, '色彩', status.color),
+          const Divider(height: 1),
+          // v1.71.0 起处理阶段多了「感知哈希」。原来只画 色彩 / 向量 / 打标，
+          // 四段里少一段 → 进度百分比与阶段行都对不上后端。
+          _counterRow(LucideIcons.fingerprint, '感知哈希', status.phash),
           const Divider(height: 1),
           _counterRow(LucideIcons.network, '向量', status.embedding),
           const Divider(height: 1),
@@ -872,12 +995,14 @@ class _IndexingPageState extends ConsumerState<IndexingPage>
     if (type == null || _failureBusy) return;
     setState(() => _failureBusy = true);
     try {
+      // v1.72.12 起重试一律连同跳过项复位，响应带回连带复位的跳过数。
       final result = await _api.retryFailures(type);
       if (!mounted) return;
+      final skippedPart = result.skipped > 0 ? '，另复位跳过 ${result.skipped} 张' : '';
       _snack(
         result.jobId > 0
-            ? '已重置 ${result.reset} 张，任务 #${result.jobId} 已开始重跑'
-            : '已重置 ${result.reset} 张'
+            ? '已重置 ${result.reset} 张$skippedPart，任务 #${result.jobId} 已开始重跑'
+            : '已重置 ${result.reset} 张$skippedPart'
                   '${result.note.isEmpty ? '' : '：${result.note}'}',
       );
       await _refreshLive();
@@ -890,6 +1015,291 @@ class _IndexingPageState extends ConsumerState<IndexingPage>
     } finally {
       if (mounted) setState(() => _failureBusy = false);
     }
+  }
+
+  // ---------------- 未入库文件 ----------------
+
+  /// 重新对齐到后端挑的「最近一次已结束扫描」：任务换了就重置分页。
+  ///
+  /// 静默刷新（[quiet]）下先探一次任务是否变化不划算——接口本身只读一次
+  /// 就能同时拿到任务 id 与明细，直接重取第一页即可。
+  Future<void> _syncSkippedFiles({bool quiet = false}) async {
+    if (quiet && _skippedLoading) return;
+    await _loadSkippedPage(0, quiet: quiet);
+  }
+
+  void _resetSkippedFiles() {
+    _skippedCursors
+      ..clear()
+      ..add(null);
+    _skippedPage = 0;
+    _skippedGen++;
+  }
+
+  Future<void> _loadSkippedPage(int page, {bool quiet = false}) async {
+    final gen = _skippedGen;
+    if (_skippedLoading && _skippedInFlightGen == gen) return;
+    _skippedInFlightGen = gen;
+    final cursor = page < _skippedCursors.length ? _skippedCursors[page] : null;
+    setState(() {
+      _skippedLoading = true;
+      if (!quiet) _skippedError = null;
+    });
+    try {
+      final result = await _api.latestSkippedFiles(
+        limit: _skippedPageSize,
+        cursor: cursor,
+      );
+      if (!mounted || gen != _skippedGen) return;
+      setState(() {
+        _skippedJobId = result.scanJobId;
+        _skippedJobStatus = result.scanJobStatusLabel;
+        _skippedDetailIncomplete = result.detailIncomplete;
+        _skippedFiles = result.items;
+        _skippedTotal = result.total;
+        _skippedCount = result.skippedCount;
+        _skippedTruncated = result.truncated;
+        _skippedPage = page;
+        if (result.cursor != null && result.cursor!.isNotEmpty) {
+          if (page + 1 < _skippedCursors.length) {
+            _skippedCursors[page + 1] = result.cursor;
+            _skippedCursors.removeRange(page + 2, _skippedCursors.length);
+          } else {
+            _skippedCursors.add(result.cursor);
+          }
+        } else if (page + 1 < _skippedCursors.length) {
+          _skippedCursors.removeRange(page + 1, _skippedCursors.length);
+        }
+        _skippedLoading = false;
+        _skippedError = null;
+      });
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _skippedLoading = false;
+        if (!quiet) _skippedError = e;
+      });
+    } on Object catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _skippedLoading = false;
+        if (!quiet) _skippedError = ApiException('parse_error', '数据解析失败：$e');
+      });
+    }
+  }
+
+  /// 「未入库文件」卡片：最近一次**已结束**扫描任务中扫到但未能入库的文件明细。
+  Widget _skippedFilesCard() {
+    final hasHistory = _skippedJobId > 0;
+    return _Card(
+      title: '未入库文件',
+      trailing: hasHistory
+          ? TextButton.icon(
+              onPressed: _skippedLoading
+                  ? null
+                  : () {
+                      _resetSkippedFiles();
+                      unawaited(_loadSkippedPage(0));
+                    },
+              icon: const Icon(LucideIcons.refreshCw, size: 16),
+              label: const Text('刷新'),
+            )
+          : null,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            '最近一次扫描中扫到（计入扫描数）但未能入库的文件：损坏或出错。'
+            '运行中的扫描不统计，明细随任务删除一并清理。',
+            style: const TextStyle(fontSize: 11.5, color: AppColors.textTertiary),
+          ),
+          const SizedBox(height: 6),
+          if (_skippedError != null)
+            _ErrorRow(
+              message: _skippedError!.message,
+              onRetry: () {
+                _resetSkippedFiles();
+                unawaited(_loadSkippedPage(0));
+              },
+            )
+          else if (!hasHistory)
+            _EmptyHint(
+              icon: _skippedLoading ? LucideIcons.loader : LucideIcons.folderX,
+              text: _skippedLoading
+                  ? '正在加载未入库明细…'
+                  : '还没有扫描记录，触发一次扫描后这里会显示结果。',
+            )
+          else ...[
+            Text(
+              '任务 #$_skippedJobId'
+              '${_skippedJobStatus.isEmpty ? '' : '（$_skippedJobStatus）'}'
+              ' · 未入库 $_skippedCount',
+              style: const TextStyle(
+                fontSize: 12,
+                color: AppColors.textSecondary,
+              ),
+            ),
+            const SizedBox(height: 8),
+            // 老任务（明细功能上线前）只留了计数，没有文件路径——别说成「一切正常」。
+            if (_skippedDetailIncomplete)
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Padding(
+                    padding: EdgeInsets.only(top: 1),
+                    child: Icon(
+                      LucideIcons.info,
+                      size: 14,
+                      color: AppColors.textTertiary,
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      '这个任务跑在明细功能上线前的版本上，只记录了 $_skippedCount 条'
+                      '未入库计数，没有保留文件路径。重新扫描一次即可看到明细。',
+                      style: const TextStyle(
+                        fontSize: 11.5,
+                        color: AppColors.textTertiary,
+                      ),
+                    ),
+                  ),
+                ],
+              )
+            else if (_skippedFiles.isEmpty)
+              _EmptyHint(
+                icon: _skippedLoading
+                    ? LucideIcons.loader
+                    : LucideIcons.checkCircle2,
+                text: _skippedLoading
+                    ? '正在加载未入库明细…'
+                    : _skippedCount > 0
+                    ? '共 $_skippedCount 条未入库，但明细已随任务清理。'
+                    : '这个任务没有未入库的文件，一切正常。',
+              )
+            else ...[
+              Column(
+                children: [
+                  for (var i = 0; i < _skippedFiles.length; i++) ...[
+                    if (i > 0) const Divider(height: 1),
+                    _skippedRow(_skippedFiles[i]),
+                  ],
+                ],
+              ),
+              if (_skippedHasPrev || _skippedHasNext)
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: _skippedPager(),
+                ),
+              if (_skippedCount > _skippedTotal)
+                Padding(
+                  padding: const EdgeInsets.only(top: 6),
+                  child: Text(
+                    _skippedTruncated
+                        ? '共 $_skippedCount 条，明细最多保留 500 条'
+                              '（当前 $_skippedTotal 条）。'
+                        : '共 $_skippedCount 条，明细仅保留最近 $_skippedTotal 条'
+                              '（随任务删除清理）。',
+                    style: const TextStyle(
+                      fontSize: 11,
+                      color: AppColors.textTertiary,
+                    ),
+                  ),
+                ),
+            ],
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _skippedRow(ScanSkippedFile item) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 9),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  item.filePath,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    color: AppColors.textPrimary,
+                  ),
+                ),
+                if (item.detail.isNotEmpty) ...[
+                  const SizedBox(height: 3),
+                  Text(
+                    item.detail,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 11.5,
+                      color: AppColors.textTertiary,
+                    ),
+                  ),
+                ],
+                if (item.createdAt.isNotEmpty) ...[
+                  const SizedBox(height: 2),
+                  Text(
+                    '记录于 ${_formatDateTime(DateTime.tryParse(item.createdAt))}',
+                    style: const TextStyle(
+                      fontSize: 10.5,
+                      color: AppColors.textTertiary,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          const SizedBox(width: 10),
+          _MiniChip(
+            text: item.reasonLabel,
+            icon: item.corrupt ? LucideIcons.fileWarning : LucideIcons.alertCircle,
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _skippedPager() {
+    final start = _skippedPage * _skippedPageSize + 1;
+    final end = _skippedPage * _skippedPageSize + _skippedFiles.length;
+    final pages = _skippedTotal > 0
+        ? (_skippedTotal / _skippedPageSize).ceil()
+        : null;
+    return Column(
+      children: [
+        PagerBar(
+          page: _skippedPage + 1,
+          pageCount: pages,
+          total: _skippedTotal > 0 ? _skippedTotal : null,
+          pageSize: _skippedPageSize,
+          loading: _skippedLoading,
+          onPrev: _skippedHasPrev
+              ? () => unawaited(_loadSkippedPage(_skippedPage - 1))
+              : null,
+          onNext: _skippedHasNext
+              ? () => unawaited(_loadSkippedPage(_skippedPage + 1))
+              : null,
+        ),
+        if (_skippedTotal > 0) ...[
+          const SizedBox(height: 6),
+          Text(
+            '第 $start–$end 条 / 共 $_skippedTotal',
+            style: const TextStyle(
+              fontSize: 12,
+              color: AppColors.textTertiary,
+            ),
+          ),
+        ],
+      ],
+    );
   }
 
   Widget _processJobsCard() {
@@ -1117,8 +1527,8 @@ class _IndexingPageState extends ConsumerState<IndexingPage>
           const SizedBox(height: 8),
           Text(
             '失败 ${_failureSummary.total} · 元数据 ${_failureSummary.metadata} · '
-            '色彩 ${_failureSummary.color} · 向量 ${_failureSummary.embedding} · '
-            '打标 ${_failureSummary.tag}',
+            '色彩 ${_failureSummary.color} · 感知哈希 ${_failureSummary.phash} · '
+            '向量 ${_failureSummary.embedding} · 打标 ${_failureSummary.tag}',
             style: const TextStyle(
               fontSize: 12,
               color: AppColors.textSecondary,
@@ -1164,55 +1574,40 @@ class _IndexingPageState extends ConsumerState<IndexingPage>
     );
   }
 
-  /// 分页条：上一页 / 页码 / 下一页，每页 10 条（不滚动自动加载）。
+  /// 分页条：上一页 / 页码（可点跳转）/ 下一页，每页 10 条（不滚动自动加载）。
   Widget _failurePager() {
     final start = _failurePage * _failurePageSize + 1;
     final end = _failurePage * _failurePageSize + _failures.length;
-    final label = _failureLoading
-        ? '第 ${_failurePage + 1} 页 · 加载中…'
-        : '第 ${_failurePage + 1} 页 · $start–$end / 共 $_failureTotal 条';
+    final pages = _failureTotal > 0
+        ? (_failureTotal / _failurePageSize).ceil()
+        : null;
     return Column(
       children: [
-        Row(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            OutlinedButton.icon(
-              onPressed: (_failureHasPrev && !_failureLoading)
-                  ? () => unawaited(_loadFailurePage(_failurePage - 1))
-                  : null,
-              icon: const Icon(LucideIcons.chevronLeft, size: 18),
-              label: const Text('上一页'),
-            ),
-            const SizedBox(width: 14),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-              decoration: BoxDecoration(
-                color: AppColors.surface,
-                borderRadius: BorderRadius.circular(999),
-                border: Border.all(color: AppColors.outline),
-              ),
-              child: Text(
-                label,
-                style: const TextStyle(
-                  fontSize: 12.5,
-                  color: AppColors.textSecondary,
-                ),
-              ),
-            ),
-            const SizedBox(width: 14),
-            FilledButton.icon(
-              // 两个条件都要满足：总数说还有下一页，且后端确实给了下一页游标。
-              onPressed:
-                  (_failureHasNext &&
-                      _failurePage + 1 < _failureCursors.length &&
-                      !_failureLoading)
-                  ? () => unawaited(_loadFailurePage(_failurePage + 1))
-                  : null,
-              icon: const Icon(LucideIcons.chevronRight, size: 18),
-              label: const Text('下一页'),
-            ),
-          ],
+        PagerBar(
+          page: _failurePage + 1,
+          pageCount: pages,
+          total: _failureTotal > 0 ? _failureTotal : null,
+          pageSize: _failurePageSize,
+          loading: _failureLoading,
+          onPrev: _failureHasPrev
+              ? () => unawaited(_loadFailurePage(_failurePage - 1))
+              : null,
+          // 两个条件都要满足：总数说还有下一页，且后端确实给了下一页游标。
+          onNext:
+              (_failureHasNext && _failurePage + 1 < _failureCursors.length)
+              ? () => unawaited(_loadFailurePage(_failurePage + 1))
+              : null,
         ),
+        if (_failureTotal > 0) ...[
+          const SizedBox(height: 6),
+          Text(
+            '第 $start–$end 条 / 共 $_failureTotal',
+            style: const TextStyle(
+              fontSize: 12,
+              color: AppColors.textTertiary,
+            ),
+          ),
+        ],
         const SizedBox(height: 8),
         Text(
           _failureHasNext ? '每页 $_failurePageSize 条，按「下一页」继续' : '已经是最后一页',
@@ -1243,7 +1638,7 @@ class _IndexingPageState extends ConsumerState<IndexingPage>
                 ),
                 const SizedBox(height: 3),
                 Text(
-                  item.lastError.isEmpty ? '（无错误信息）' : item.lastError,
+                  _failureDetailText(item),
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(
@@ -1251,6 +1646,18 @@ class _IndexingPageState extends ConsumerState<IndexingPage>
                     color: AppColors.textTertiary,
                   ),
                 ),
+                if (_failureMetaText(item).isNotEmpty) ...[
+                  const SizedBox(height: 2),
+                  Text(
+                    _failureMetaText(item),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 10.5,
+                      color: AppColors.textTertiary,
+                    ),
+                  ),
+                ],
               ],
             ),
           ),
@@ -1348,6 +1755,17 @@ class _IndexingPageState extends ConsumerState<IndexingPage>
               color: AppColors.textSecondary,
             ),
           ),
+          if (root.excludePatterns.isNotEmpty) ...[
+            const SizedBox(height: 4),
+            Text(
+              '排除：${root.excludePatterns.join(' · ')}',
+              style: const TextStyle(
+                fontFamily: 'monospace',
+                fontSize: 11.5,
+                color: AppColors.textTertiary,
+              ),
+            ),
+          ],
           const SizedBox(height: 8),
           Wrap(
             spacing: 8,
@@ -1870,15 +2288,25 @@ class _NewRoot {
     required this.displayName,
     required this.recursive,
     required this.includeHidden,
+    required this.enabled,
+    required this.excludePatterns,
   });
 
   final String path;
   final String displayName;
   final bool recursive;
   final bool includeHidden;
+  final bool enabled;
+
+  /// 排除 glob（相对根目录）。空 = 不排除。
+  final List<String> excludePatterns;
 }
 
-/// 新增根目录对话框：路径 + 显示名 + 递归 + 含隐藏文件。
+/// 新增根目录对话框：路径 + 显示名 + 递归 / 隐藏文件 / 启用 + 排除模式。
+///
+/// v1.72 后端 `createScanRootRequest` 新增了 `enabled` 与 `exclude_patterns`，
+/// 界面上一直没有对应输入项，等于这两个字段永远只能取默认值
+/// （启用、不排除任何目录）——需要排除 `.thumbnails/` 之类的目录时只能改库。
 class _AddRootDialog extends StatefulWidget {
   const _AddRootDialog();
 
@@ -1889,16 +2317,26 @@ class _AddRootDialog extends StatefulWidget {
 class _AddRootDialogState extends State<_AddRootDialog> {
   final TextEditingController _path = TextEditingController();
   final TextEditingController _name = TextEditingController();
+  final TextEditingController _exclude = TextEditingController();
   bool _recursive = true;
   bool _includeHidden = false;
+  bool _enabled = true;
   String? _pathError;
 
   @override
   void dispose() {
     _path.dispose();
     _name.dispose();
+    _exclude.dispose();
     super.dispose();
   }
+
+  /// 排除模式：换行或半角逗号分隔，去掉空白项；
+  /// glob 里允许出现空格（如 `"my photos/*"`），所以空格不作为分隔符。
+  static List<String> parsePatterns(String raw) => [
+    for (final segment in raw.split(RegExp(r'[\n,]')))
+      if (segment.trim().isNotEmpty) segment.trim(),
+  ];
 
   void _submit() {
     final path = _path.text.trim();
@@ -1912,6 +2350,8 @@ class _AddRootDialogState extends State<_AddRootDialog> {
         displayName: _name.text.trim(),
         recursive: _recursive,
         includeHidden: _includeHidden,
+        enabled: _enabled,
+        excludePatterns: parsePatterns(_exclude.text),
       ),
     );
   }
@@ -1949,6 +2389,22 @@ class _AddRootDialogState extends State<_AddRootDialog> {
                 prefixIcon: Icon(LucideIcons.tag),
               ),
             ),
+            const SizedBox(height: 14),
+            TextField(
+              onTapOutside: dismissKeyboardOnTapOutside,
+              controller: _exclude,
+              autocorrect: false,
+              minLines: 1,
+              maxLines: 4,
+              keyboardType: TextInputType.multiline,
+              decoration: const InputDecoration(
+                labelText: '排除模式（可选）',
+                hintText: '.thumbnails/*\n@eaDir/*',
+                helperText: '相对根目录的 glob，每行一条；命中的目录 / 文件不扫描',
+                prefixIcon: Icon(LucideIcons.filterX),
+                alignLabelWithHint: true,
+              ),
+            ),
             SwitchListTile(
               contentPadding: EdgeInsets.zero,
               value: _recursive,
@@ -1960,6 +2416,16 @@ class _AddRootDialogState extends State<_AddRootDialog> {
               value: _includeHidden,
               onChanged: (value) => setState(() => _includeHidden = value),
               title: const Text('包含隐藏文件', style: TextStyle(fontSize: 14)),
+            ),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              value: _enabled,
+              onChanged: (value) => setState(() => _enabled = value),
+              title: const Text('立即启用', style: TextStyle(fontSize: 14)),
+              subtitle: const Text(
+                '启用后会自动为该目录创建扫描任务；停用的根目录不参与扫描与出图',
+                style: TextStyle(fontSize: 11.5, color: AppColors.textTertiary),
+              ),
             ),
           ],
         ),
@@ -1979,9 +2445,9 @@ class _AddRootDialogState extends State<_AddRootDialog> {
 
 String _statusHeadline(ScanStatus status, {bool cancelling = false}) {
   // 取消请求已发出但还没停：别继续显示「正在扫描文件」，让人以为没点中。
-  if (cancelling) return '正在取消，等当前这批处理完就停';
+  if (cancelling) return '已提交取消 · 当前批次跑完即停';
   if (status.scanning) return '正在扫描文件';
-  if (status.processing) return '正在处理色彩 / 向量 / 打标';
+  if (status.processing) return '正在处理色彩 / 感知哈希 / 向量 / 打标';
   if (status.finalizeDone < status.finalizeTotal) return '正在重算图集';
   return '空闲 · 没有正在进行的任务';
 }
@@ -1996,9 +2462,19 @@ Color _jobStatusColor(String status) => switch (status) {
   _ => AppColors.textSecondary,
 };
 
-String _scanDetail(ScanStageCounters scan) =>
-    '已扫描 ${scan.scanned} · 新增 ${scan.added} · 更新 ${scan.updated} · '
-    '缺失 ${scan.missing} · 移动 ${scan.moved} · 删除 ${scan.deleted}';
+String _scanDetail(ScanStageCounters scan) {
+  final parts = <String>[
+    '已扫描 ${scan.scanned}',
+    '新增 ${scan.added}',
+    '更新 ${scan.updated}',
+    // v1.72.1：扫到但未入库的差额。为 0 时不必占一格，省得每行都以「跳过 0」结尾。
+    if (scan.skipped > 0) '跳过 ${scan.skipped}',
+    '缺失 ${scan.missing}',
+    '移动 ${scan.moved}',
+    '删除 ${scan.deleted}',
+  ];
+  return parts.join(' · ');
+}
 
 /// 扫描行的展示数据：运行中优先用 `/api/scan/status` 的实时计数，
 /// 空闲时回退到任务历史。
@@ -2084,6 +2560,25 @@ String _counterDetail(StageCounter counter) {
   if (counter.total == 0) return '暂无任务';
   final parts = <String>['已完成 ${counter.done}/${counter.total}'];
   if (counter.pending > 0) parts.add('待处理 ${counter.pending}');
+  return parts.join(' · ');
+}
+
+/// 失败明细的详情行：优先展示后端的 `last_error`；跳过项往往没有错误记录
+/// （跳过≠出错，是依赖的上游环节没成功），此时给出解释性文案而不是「无错误信息」，
+/// 避免看起来像详情缺失。
+String _failureDetailText(TaskFailure item) {
+  if (item.lastError.isNotEmpty) return item.lastError;
+  return '（无错误信息）';
+}
+
+/// 失败明细的时间行：最近更新时间；仍会自动重试时附下次重试排期。
+String _failureMetaText(TaskFailure item) {
+  final updated = DateTime.tryParse(item.updatedAt);
+  final parts = <String>[
+    if (updated != null) '最近更新 ${_formatDateTime(updated)}',
+    if (item.retryable && item.nextRetryAt.isNotEmpty)
+      '下次重试 ${_formatRelative(DateTime.tryParse(item.nextRetryAt))}',
+  ];
   return parts.join(' · ');
 }
 

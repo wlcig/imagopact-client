@@ -260,6 +260,10 @@ class LibraryApi {
   Future<void> deleteVocabulary(int id) =>
       client.deleteData('/api/settings/tag-vocabulary/$id');
 
+  /// 重建标签向量缓存（换模型 / 改全局模板后用）。
+  ///
+  /// 单条标签改 `embedding_text` / `prompt_template` 后的向量重建与绑定重算
+  /// 由后端在 PATCH 里负责，客户端不再补调这个接口。
   Future<void> reembedVocabulary() =>
       client.postData('/api/settings/tag-vocabulary/reembed');
 

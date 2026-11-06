@@ -83,6 +83,27 @@ class BrowseController extends ChangeNotifier {
   /// 丢弃游标重开一轮（「清空重看」/ 换方向 / 换连接）。
   Future<void> refresh() => _reload(resume: false);
 
+  /// 只换签名 URL：按当前 items 的 ids 重拉元数据、原地替换
+  /// （v1.72 媒体签名 5 分钟有效，[mediaEpochProvider] 到点调用）。
+  ///
+  /// 不重新出图、不动游标、不进请求队列的尾端——这是保鲜不是取图。
+  /// 失败无所谓：旧签名还能撑到下一轮，加载器撞 401 也有被动重试兜底。
+  Future<void> refreshMediaUrls() async {
+    if (items.isEmpty || _loading) return;
+    final ids = [for (final brief in items) brief.id];
+    try {
+      final fresh = await api.batchBriefs(ids);
+      // 条数对不上说明池被别处改过（撤销 / 重新登录顶掉），交给正常流程处理。
+      if (fresh.length != items.length) return;
+      for (var i = 0; i < items.length; i++) {
+        items[i] = fresh[i];
+      }
+      notifyListeners();
+    } on Object {
+      // 静默：下一次 epoch 或被动重试会补上。
+    }
+  }
+
   Future<void> _reload({required bool resume}) async {
     _generation++;
     items.clear();

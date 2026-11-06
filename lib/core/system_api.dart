@@ -65,6 +65,8 @@ class SystemApi {
     String? displayName,
     bool recursive = true,
     bool includeHidden = false,
+    bool enabled = true,
+    List<String> excludePatterns = const [],
   }) => client.postData(
     '/api/scan/roots',
     body: {
@@ -72,6 +74,10 @@ class SystemApi {
       'display_name': ?displayName,
       'recursive': recursive,
       'include_hidden': includeHidden,
+      'enabled': enabled,
+      // 后端 `createScanRootRequest` 支持排除 glob（相对根目录，如 "thumbs/*"）；
+      // 空列表不发送，交由后端用默认值，避免把「没填」写成「清空」。
+      if (excludePatterns.isNotEmpty) 'exclude_patterns': excludePatterns,
     },
   );
 
@@ -81,6 +87,7 @@ class SystemApi {
     String? displayName,
     bool? recursive,
     bool? includeHidden,
+    List<String>? excludePatterns,
   }) => client.patchData(
     '/api/scan/roots/$id',
     body: {
@@ -88,6 +95,7 @@ class SystemApi {
       'display_name': ?displayName,
       'recursive': ?recursive,
       'include_hidden': ?includeHidden,
+      'exclude_patterns': ?excludePatterns,
     },
   );
 
@@ -146,12 +154,59 @@ class SystemApi {
   }
 
   /// 重试某一类的失败图片（重置为待处理并自动创建重跑任务）。
+  ///
+  /// v1.72.12 起重试一律连同跳过项（status=3）复位，不再有 `include_skipped`
+  /// 开关；响应的 `skipped` 字段会带回本次连带复位的跳过项数。
   Future<TaskRetryResult> retryFailures(TaskType type) async {
     final data = await client.postData(
       '/api/tasks/failures/retry?task_type=${type.wireValue}',
       body: const <String, dynamic>{},
     );
     return TaskRetryResult.fromJson((data as Map).cast<String, dynamic>());
+  }
+
+  /// 扫描任务的「扫到但未入库」文件明细（v1.72.14 起）。
+  ///
+  /// 每任务最多保留 500 条明细；`truncated` 为 true 表示仅计数未留痕。
+  /// 明细随扫描任务删除一并清理。
+  Future<ScanSkippedFilesPage> scanSkippedFiles(
+    int jobId, {
+    int limit = 50,
+    String? cursor,
+  }) async {
+    final data = await client.getData(
+      '/api/scan/jobs/$jobId/skipped',
+      query: {
+        'limit': limit,
+        if (cursor != null && cursor.isNotEmpty) 'cursor': cursor,
+      },
+    );
+    return ScanSkippedFilesPage.fromJson(
+      (data as Map).cast<String, dynamic>(),
+    );
+  }
+
+  /// 最近一次**已结束**扫描任务的未入库文件明细（v1.72.18 起的便捷入口）。
+  ///
+  /// 不必先查任务列表拿 id——后端自己挑「最近一次非 running 的任务」：
+  /// 运行中任务的明细还在陆续写入，拿它当答案只会得到半成品。
+  /// [ScanSkippedFilesPage.scanJobId] 为 0 表示还没有任何扫描历史；
+  /// [ScanSkippedFilesPage.detailIncomplete] 为 true 表示该任务跑在
+  /// 明细功能（v1.72.13）之前的版本上，只留了计数没有文件路径。
+  Future<ScanSkippedFilesPage> latestSkippedFiles({
+    int limit = 50,
+    String? cursor,
+  }) async {
+    final data = await client.getData(
+      '/api/scan/skipped',
+      query: {
+        'limit': limit,
+        if (cursor != null && cursor.isNotEmpty) 'cursor': cursor,
+      },
+    );
+    return ScanSkippedFilesPage.fromJson(
+      (data as Map).cast<String, dynamic>(),
+    );
   }
 
   // ---------------- 运行参数 ----------------

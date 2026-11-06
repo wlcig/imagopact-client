@@ -5,11 +5,15 @@ import '../../core/api_client.dart';
 import '../../core/feedback.dart';
 import '../../core/gallery_api.dart';
 import '../../core/keyboard.dart';
+import '../../core/media_refresh.dart';
+import '../../core/media_url.dart';
 import '../../core/providers.dart';
 import '../../core/theme.dart';
 import '../../core/thumb_size.dart';
 import '../../models/filter_condition.dart';
 import '../../models/image_brief.dart';
+import '../../widgets/loader_cat.dart';
+import '../../widgets/pager_bar.dart';
 import '../detail/image_detail_page.dart';
 
 import 'package:lucide_icons_flutter/lucide_icons.dart';
@@ -186,6 +190,14 @@ class _AllImagesPageState extends ConsumerState<AllImagesPage> {
       ),
     );
   }
+
+  /// 签名过期（401）时按 id 换新签名 URL，同一缓存键内重试。
+  Future<MediaRef?> _refreshThumbRef(int imageId) => refreshSignedThumb(
+    client: _api.client,
+    api: _api,
+    imageId: imageId,
+    size: thumbGridSize,
+  );
 
   Future<void> _toggleLike(ImageBrief brief) async {
     try {
@@ -386,6 +398,7 @@ class _AllImagesPageState extends ConsumerState<AllImagesPage> {
                   // 标记只看共享反馈：任何一处改了这里立刻跟着变。
                   liked: marks[brief.id] == FeedbackType.like,
                   disliked: marks[brief.id] == FeedbackType.dislike,
+                  onExpired: () => _refreshThumbRef(brief.id),
                   onTap: () => _openDetail(brief),
                   onLike: () => _toggleLike(brief),
                 );
@@ -403,11 +416,9 @@ class _AllImagesPageState extends ConsumerState<AllImagesPage> {
     );
   }
 
-  /// 分页条：上一页 / 页码 / 下一页（不滚动自动加载，翻页由按钮驱动）。
+  /// 分页条：上一页 / 页码（可点跳转）/ 下一页（不滚动自动加载，由按钮驱动）。
   Widget _pager() {
-    final pageLabel = _loading
-        ? '第 ${_pageIndex + 1} 页 · 加载中…'
-        : '第 ${_pageIndex + 1} 页';
+    final pages = _total > 0 ? (_total / _pageSize).ceil() : null;
     return Column(
       children: [
         if (_failure != null) ...[
@@ -421,43 +432,18 @@ class _AllImagesPageState extends ConsumerState<AllImagesPage> {
           ),
           const SizedBox(height: 10),
         ],
-        Row(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            OutlinedButton.icon(
-              onPressed: (_hasPrev && !_loading)
-                  ? () => _turnPage(false)
-                  : null,
-              icon: const Icon(LucideIcons.chevronLeft, size: 18),
-              label: const Text('上一页'),
-            ),
-            const SizedBox(width: 14),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-              decoration: BoxDecoration(
-                color: AppColors.surface,
-                borderRadius: BorderRadius.circular(999),
-                border: Border.all(color: AppColors.outline),
-              ),
-              child: Text(
-                _total > 0 ? '$pageLabel · 共 $_total 张' : pageLabel,
-                style: const TextStyle(
-                  fontSize: 12.5,
-                  color: AppColors.textSecondary,
-                ),
-              ),
-            ),
-            const SizedBox(width: 14),
-            FilledButton.icon(
-              onPressed: (_hasNext && !_loading) ? () => _turnPage(true) : null,
-              icon: const Icon(LucideIcons.chevronRight, size: 18),
-              label: const Text('下一页'),
-            ),
-          ],
+        PagerBar(
+          page: _pageIndex + 1,
+          pageCount: pages,
+          total: _total > 0 ? _total : null,
+          pageSize: _pageSize,
+          loading: _loading,
+          onPrev: _hasPrev ? () => _turnPage(false) : null,
+          onNext: _hasNext ? () => _turnPage(true) : null,
         ),
         const SizedBox(height: 8),
         Text(
-          _hasNext ? '每页 $_pageSize 张，按「下一页」继续' : '已经是最后一页',
+          _hasNext ? '每页 $_pageSize 张，点页码可直达' : '已经是最后一页',
           style: const TextStyle(fontSize: 12, color: AppColors.textTertiary),
         ),
       ],
@@ -473,6 +459,7 @@ class _ImageTile extends StatelessWidget {
     required this.disliked,
     required this.onTap,
     required this.onLike,
+    this.onExpired,
   });
 
   final ImageBrief brief;
@@ -481,6 +468,9 @@ class _ImageTile extends StatelessWidget {
   final bool disliked;
   final VoidCallback onTap;
   final VoidCallback onLike;
+
+  /// 签名过期（401）时换新 URL；同一缓存键内重试，图片自动恢复。
+  final Future<MediaRef?> Function()? onExpired;
 
   @override
   Widget build(BuildContext context) {
@@ -493,7 +483,7 @@ class _ImageTile extends StatelessWidget {
           child: Stack(
             fit: StackFit.expand,
             children: [
-              _TileImage(brief: brief, client: client),
+              _TileImage(brief: brief, client: client, onExpired: onExpired),
               const Positioned(
                 left: 0,
                 right: 0,
@@ -569,10 +559,13 @@ class _ImageTile extends StatelessWidget {
 }
 
 class _TileImage extends StatelessWidget {
-  const _TileImage({required this.brief, required this.client});
+  const _TileImage({required this.brief, required this.client, this.onExpired});
 
   final ImageBrief brief;
   final ApiClient client;
+
+  /// 签名过期（401）时换新 URL；同一缓存键内重试，图片自动恢复。
+  final Future<MediaRef?> Function()? onExpired;
 
   @override
   Widget build(BuildContext context) {
@@ -584,15 +577,23 @@ class _TileImage extends StatelessWidget {
     return LayoutBuilder(
       builder: (context, constraints) {
         final width = constraints.maxWidth;
-        final decodeWidth = width.isFinite && width > 0
-            ? (width * dpr).round()
-            : null;
-        return Image.network(
-          client.thumbUri(brief.id, size: thumbGridSize).toString(),
-          headers: client.imageHeaders,
+        // v1.72：签名 URL 优先（缓存键稳定，URL 轮换不失效缓存）。
+        // 解码宽度由 gridThumbImage 内部按 logicalWidth × dpr 量化，这里不重复算。
+        return Image(
+          image: gridThumbImage(
+            ref: MediaUrls.thumbOf(brief, client, size: thumbGridSize),
+            client: client,
+            logicalWidth: width.isFinite && width > 0 ? width : 0,
+            devicePixelRatio: dpr,
+            onExpired: onExpired,
+          ),
           fit: BoxFit.cover,
-          cacheWidth: decodeWidth,
-          gaplessPlayback: true,
+          gaplessPlayback: false,
+          // 换页后旧帧不保留：先灰底 + 猫咪动效，出帧再换成图。
+          frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
+            if (wasSynchronouslyLoaded || frame != null) return child;
+            return const LoaderCat();
+          },
           errorBuilder: (context, error, stack) => const Center(
             child: Icon(
               LucideIcons.imageOff,

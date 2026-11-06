@@ -125,7 +125,8 @@ class PlaybackSettingsPage extends ConsumerWidget {
               text:
                   '当前按「${settings.browseThumbLevel.label}」取图：'
                   '${_memoryHint(context, settings.browseThumbLevel)}。'
-                  '解码后的图进 Flutter 的图片缓存，上限 100 MB，'
+                  '解码后的图进 Flutter 的图片缓存，上限 ${settings.imageCacheLimitMb} MB'
+                  '（可在「存储与设备 → 浏览缓存」调整），'
                   '超出按最久未用淘汰——不会因为连续轮播一直涨到 OOM。',
             ),
           ],

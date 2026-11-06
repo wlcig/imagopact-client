@@ -10,6 +10,7 @@ import 'package:imagopact/core/app_settings.dart';
 import 'package:imagopact/core/providers.dart';
 import 'package:imagopact/core/theme.dart';
 import 'package:imagopact/features/detail/image_detail_page.dart';
+import 'package:imagopact/widgets/signed_media_image.dart';
 
 /// 详情页的两个后续动作：
 /// - 「放大查看」→ 复用浏览页的缩放窗口（双指 / 双击）；
@@ -149,6 +150,63 @@ void main() {
     expect((jsonDecode(searches.single.body) as Map)['image_id'], 7);
     // 搜索页带着基准图打开：说明链路没有断。
     expect(find.text('基准图 #7'), findsOneWidget);
+  });
+
+  /// 详情页是「看原图」的正式入口：必须直接取 `/file`，且**不能**套
+  /// `ResizeImage` —— 夹到 2560 等于在客户端偷偷降采样，放大看细节会发糊。
+  testWidgets('详情页按原始像素解码：/file 不再被夹到 2560', (tester) async {
+    await pumpDetail(tester);
+
+    final providers = [
+      for (final image in tester.widgetList<Image>(find.byType(Image)))
+        image.image,
+    ];
+
+    final direct = providers
+        .whereType<SignedMediaImage>()
+        .where((p) => p.ref.cacheKey == 'file:7')
+        .toList();
+    expect(direct, hasLength(1), reason: '详情页必须直接取 /file 原图');
+    expect(
+      direct.single.ref.uri.toString(),
+      'http://nas:8082/api/images/7/file',
+    );
+
+    final capped = providers
+        .whereType<ResizeImage>()
+        .where(
+          (r) =>
+              r.imageProvider is SignedMediaImage &&
+              (r.imageProvider as SignedMediaImage).ref.cacheKey == 'file:7',
+        );
+    expect(capped, isEmpty, reason: '原图不能被 ResizeImage 降采样');
+  });
+
+  testWidgets('放大窗口沿用同一份原图，同样不夹解码尺寸', (tester) async {
+    await pumpDetail(tester);
+
+    await tester.tap(find.text('放大查看'));
+    await tester.pumpAndSettle();
+
+    final providers = [
+      for (final image in tester.widgetList<Image>(find.byType(Image)))
+        image.image,
+    ];
+    final capped = providers
+        .whereType<ResizeImage>()
+        .where(
+          (r) =>
+              r.imageProvider is SignedMediaImage &&
+              (r.imageProvider as SignedMediaImage).ref.cacheKey == 'file:7',
+        );
+    expect(capped, isEmpty);
+    // 与详情页主图共用缓存键：打开放大不会重新解码一份。
+    expect(
+      providers
+          .whereType<SignedMediaImage>()
+          .where((p) => p.ref.cacheKey == 'file:7'),
+      isNotEmpty,
+    );
   });
 }
 

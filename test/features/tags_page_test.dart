@@ -278,7 +278,7 @@ void main() {
     await tester.pumpAndSettle();
 
     // 第一页：1–60 / 共 70。
-    expect(find.text('第 1 页 · 1–60 / 共 70 张'), findsOneWidget);
+    expect(find.text('1–60 / 共 70 张'), findsOneWidget);
     final first = calls.firstWhere(
       (request) =>
           Uri.decodeComponent(request.url.path) == '/api/tags/海景/images',
@@ -306,7 +306,7 @@ void main() {
           Uri.decodeComponent(request.url.path) == '/api/tags/海景/images',
     );
     expect(second.url.queryParameters['offset'], '60');
-    expect(find.text('第 2 页 · 61–70 / 共 70 张'), findsOneWidget);
+    expect(find.text('61–70 / 共 70 张'), findsOneWidget);
     // 第二页第一张（#61）已经在网格里，说明 offset 真的翻过去了。
     expect(find.textContaining('#61'), findsOneWidget);
     expect(
@@ -324,7 +324,19 @@ void main() {
     // 回上一页：offset 归零，且不会把 70 张当成「只有 60 张」。
     await tester.tap(find.text('上一页'));
     await tester.pumpAndSettle();
-    expect(find.text('第 1 页 · 1–60 / 共 70 张'), findsOneWidget);
+    expect(find.text('1–60 / 共 70 张'), findsOneWidget);
+  });
+
+  testWidgets('页码胶囊只做展示，不再触发跳转（等后端翻页接口）', (tester) async {
+    await pump(tester, client());
+
+    await tester.tap(find.text('海景'));
+    await tester.pumpAndSettle();
+    expect(find.text('第 1 页 / 共 2 页 · 还剩 1 页'), findsOneWidget);
+
+    await tester.tap(find.textContaining('第 1 页 / 共 2 页'));
+    await tester.pumpAndSettle();
+    expect(find.text('跳转到指定页'), findsNothing);
   });
 }
 

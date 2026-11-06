@@ -1,6 +1,7 @@
 /// 处理任务与失败明细（`/api/process-jobs`、`/api/tasks/failures`）。
 ///
-/// 任务类型：metadata（元数据）/ color（主色调）/ embedding（向量）/ tag（自动打标）；
+/// 任务类型：metadata（元数据）/ color（主色调）/ phash（感知哈希）/
+/// embedding（向量）/ tag（自动打标）；
 /// 范围：all（完整重算）/ failed（失败 + 未处理）/ pending（仅未处理）。
 library;
 
@@ -8,6 +9,7 @@ library;
 enum TaskType {
   metadata('metadata', '元数据'),
   color('color', '色彩'),
+  phash('phash', '感知哈希'),
   embedding('embedding', '向量'),
   tag('tag', '打标');
 
@@ -150,6 +152,7 @@ class TaskFailureSummary {
     this.total = 0,
     this.metadata = 0,
     this.color = 0,
+    this.phash = 0,
     this.embedding = 0,
     this.tag = 0,
   });
@@ -157,6 +160,7 @@ class TaskFailureSummary {
   final int total;
   final int metadata;
   final int color;
+  final int phash;
   final int embedding;
   final int tag;
 
@@ -165,6 +169,7 @@ class TaskFailureSummary {
         total: (json['total'] as num?)?.toInt() ?? 0,
         metadata: (json['metadata'] as num?)?.toInt() ?? 0,
         color: (json['color'] as num?)?.toInt() ?? 0,
+        phash: (json['phash'] as num?)?.toInt() ?? 0,
         embedding: (json['embedding'] as num?)?.toInt() ?? 0,
         tag: (json['tag'] as num?)?.toInt() ?? 0,
       );
@@ -202,12 +207,19 @@ class TaskFailurePage {
 class TaskRetryResult {
   const TaskRetryResult({
     this.reset = 0,
+    this.skipped = 0,
     this.jobId = 0,
     this.note = '',
     this.taskType = '',
   });
 
+  /// 被重置为待处理的**失败项**数（status=2）。
   final int reset;
+
+  /// 被重置为待处理的**跳过项**数（status=3）。v1.72.12 起重试一律
+  /// 连同跳过项复位，不再有 `include_skipped` 开关。
+  final int skipped;
+
   final int jobId;
   final String note;
   final String taskType;
@@ -215,6 +227,7 @@ class TaskRetryResult {
   factory TaskRetryResult.fromJson(Map<String, dynamic> json) =>
       TaskRetryResult(
         reset: (json['reset'] as num?)?.toInt() ?? 0,
+        skipped: (json['skipped'] as num?)?.toInt() ?? 0,
         jobId: (json['job_id'] as num?)?.toInt() ?? 0,
         note: (json['note'] as String?) ?? '',
         taskType: (json['task_type'] as String?) ?? '',

@@ -8,6 +8,8 @@ import '../../core/gallery_api.dart';
 import '../../core/keyboard.dart';
 import '../../core/layout.dart';
 import '../../core/library_api.dart';
+import '../../core/media_refresh.dart';
+import '../../core/media_url.dart';
 import '../../core/providers.dart';
 import '../../core/system_api.dart';
 import '../../core/theme.dart';
@@ -15,6 +17,7 @@ import '../../models/image_brief.dart';
 import '../../models/tag.dart';
 import '../../widgets/drag_through.dart';
 import '../../widgets/grid_thumb.dart';
+import '../../widgets/pager_bar.dart';
 import '../common/text_prompt_dialog.dart';
 import '../detail/image_detail_page.dart';
 import '../settings/pages/tagging_settings_page.dart';
@@ -549,6 +552,8 @@ class _TagImagesPageState extends State<_TagImagesPage> {
   Future<void> _load({int? offset}) async {
     final target = offset ?? _offset;
     if (target < 0) return;
+    // 真正换了页才回顶；同页静默刷新（标签变动信号）不该把视口拽走。
+    final paged = target != _offset;
     setState(() {
       _loading = true;
       _error = null;
@@ -567,6 +572,7 @@ class _TagImagesPageState extends State<_TagImagesPage> {
         _total = page.total;
         _loading = false;
       });
+      if (paged && _scroll.hasClients) _scroll.jumpTo(0);
     } on Object catch (e) {
       if (!mounted) return;
       setState(() {
@@ -583,6 +589,14 @@ class _TagImagesPageState extends State<_TagImagesPage> {
       ),
     );
   }
+
+  /// 签名过期（401）时按 id 换新签名 URL，同一缓存键内重试。
+  Future<MediaRef?> _refreshThumbRef(int imageId) => refreshSignedThumb(
+    client: widget.client,
+    api: _gallery,
+    imageId: imageId,
+    size: 800,
+  );
 
   @override
   Widget build(BuildContext context) {
@@ -642,6 +656,7 @@ class _TagImagesPageState extends State<_TagImagesPage> {
               return _PhotoTile(
                 brief: brief,
                 client: widget.client,
+                onExpired: () => _refreshThumbRef(brief.id),
                 onTap: () => _openDetail(brief),
               );
             },
@@ -653,43 +668,38 @@ class _TagImagesPageState extends State<_TagImagesPage> {
     );
   }
 
-  /// 分页条：offset 分页，按 total 判断有没有下一页。
+  /// 分页条：offset 分页，按 total 判断有没有下一页；页码可点直达。
   Widget _pager() {
     final from = _offset + 1;
     final to = _offset + _items.length;
+    final pages = _total > 0 ? (_total / _pageSize).ceil() : null;
     return Container(
       padding: const EdgeInsets.fromLTRB(20, 10, 20, 12),
       decoration: const BoxDecoration(
         color: AppColors.surface,
         border: Border(top: BorderSide(color: AppColors.outline)),
       ),
-      child: Row(
+      child: Column(
         children: [
-          OutlinedButton.icon(
-            onPressed: (_hasPrev && !_loading)
-                ? () => _load(offset: _offset - _pageSize)
-                : null,
-            icon: const Icon(LucideIcons.chevronLeft, size: 18),
-            label: const Text('上一页'),
+          PagerBar(
+            page: _pageIndex,
+            pageCount: pages,
+            total: _total > 0 ? _total : null,
+            pageSize: _pageSize,
+            loading: _loading,
+            onPrev: _hasPrev ? () => _load(offset: _offset - _pageSize) : null,
+            onNext: _hasNext ? () => _load(offset: _offset + _pageSize) : null,
           ),
-          const Spacer(),
-          Text(
-            _loading
-                ? '第 $_pageIndex 页 · 加载中…'
-                : '第 $_pageIndex 页 · $from–$to / 共 $_total 张',
-            style: const TextStyle(
-              fontSize: 12,
-              color: AppColors.textSecondary,
+          if (_total > 0) ...[
+            const SizedBox(height: 6),
+            Text(
+              '$from–$to / 共 $_total 张',
+              style: const TextStyle(
+                fontSize: 12,
+                color: AppColors.textTertiary,
+              ),
             ),
-          ),
-          const Spacer(),
-          FilledButton.tonalIcon(
-            onPressed: (_hasNext && !_loading)
-                ? () => _load(offset: _offset + _pageSize)
-                : null,
-            icon: const Icon(LucideIcons.chevronRight, size: 18),
-            label: const Text('下一页'),
-          ),
+          ],
         ],
       ),
     );
@@ -702,11 +712,15 @@ class _PhotoTile extends StatelessWidget {
     required this.brief,
     required this.client,
     required this.onTap,
+    this.onExpired,
   });
 
   final ImageBrief brief;
   final ApiClient client;
   final VoidCallback onTap;
+
+  /// 签名过期（401）时换新 URL；同一缓存键内重试，图片自动恢复。
+  final Future<MediaRef?> Function()? onExpired;
 
   @override
   Widget build(BuildContext context) {
@@ -720,8 +734,9 @@ class _PhotoTile extends StatelessWidget {
             fit: StackFit.expand,
             children: [
               GridThumb(
-                uri: client.thumbUri(brief.id, size: 800),
-                headers: client.imageHeaders,
+                ref: MediaUrls.thumbOf(brief, client, size: 800),
+                client: client,
+                onExpired: onExpired,
                 errorBuilder: (context, error, stack) => const Center(
                   child: Icon(
                     LucideIcons.imageOff,

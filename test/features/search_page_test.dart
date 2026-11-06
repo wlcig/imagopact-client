@@ -13,6 +13,7 @@ import 'package:imagopact/core/theme.dart';
 import 'package:imagopact/features/detail/image_detail_page.dart';
 import 'package:imagopact/features/search/search_page.dart';
 import 'package:imagopact/widgets/grid_thumb.dart';
+import 'package:imagopact/widgets/signed_media_image.dart';
 
 /// 搜索页：**同一个输入框** + 四张方式卡（语义 / 混合 / 路径 / 图搜图）。
 /// 卡片只负责选中（默认语义），点「搜索」才发请求；
@@ -25,6 +26,7 @@ void main() {
     bool degraded = false,
     Completer<void>? semanticGate,
     Completer<void>? pageGate,
+    bool pathEmpty = false,
   }) {
     calls = [];
     final client = ApiClient(
@@ -40,6 +42,15 @@ void main() {
             final mode = request.url.queryParameters['mode'] ?? 'images';
             // v1.68：mode=folders 回目录层级 + 张数 + 封面 id；mode=images 仍是 ids。
             if (mode == 'folders') {
+              if (pathEmpty) {
+                return _json({
+                  'data': {
+                    'folders': const <Object?>[],
+                    'cursor': null,
+                    'total': 0,
+                  },
+                });
+              }
               return _json({
                 'data': {
                   'folders': cursor == null
@@ -69,9 +80,11 @@ void main() {
             }
             return _json({
               'data': {
-                'ids': cursor == null ? [11, 12] : [13],
-                'cursor': cursor == null ? 'p1' : null,
-                'total': 3,
+                'ids': pathEmpty
+                    ? const <int>[]
+                    : (cursor == null ? [11, 12] : [13]),
+                'cursor': pathEmpty ? null : (cursor == null ? 'p1' : null),
+                'total': pathEmpty ? 0 : 3,
               },
             });
           case '/api/search/semantic':
@@ -330,19 +343,21 @@ void main() {
     expect(find.text('共 3 个文件夹 · 本页 2 个'), findsOneWidget);
     // 文件夹模式同样要有分页条：原来判据只看 _items（文件夹模式下恒空），
     // 命中超过 50 个目录时用户永远翻不到第 2 页。
-    expect(find.text('第 1 页 · 本页 2 / 共 3 个文件夹'), findsOneWidget);
+    expect(find.text('本页 2 个文件夹 · 共 3 个'), findsOneWidget);
     expect(find.text('大山'), findsOneWidget);
     expect(find.text('/photos/夏夏子/大山'), findsOneWidget);
     expect(find.text('12 张'), findsOneWidget);
 
     // v1.68 的 cover_image_id：有封面就取缩略图，没有（老后端 / 0）就退图标。
+    // v1.72 起封面走 IdThumb → SignedMediaImage（缓存键与签名无关），
+    // URL 在 ref.uri；解析链是 ResizeImage(SignedMediaImage)。
     final covers = tester
         .widgetList<Image>(find.byType(Image))
         .map((image) => image.image)
         .whereType<ResizeImage>()
         .map((image) => image.imageProvider)
-        .whereType<NetworkImage>()
-        .map((image) => image.url)
+        .whereType<SignedMediaImage>()
+        .map((image) => image.ref.uri.toString())
         .toList();
     expect(
       covers.any((url) => url.contains('/api/images/501/thumb')),
@@ -361,6 +376,28 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('3 张'), findsOneWidget);
     expect(find.textContaining('#11'), findsNothing);
+  });
+
+  testWidgets('路径搜索零命中时视图切换仍在（不再随结果卡消失）', (tester) async {
+    await pump(tester, client(pathEmpty: true));
+    await search(tester, '不存在的目录', '路径');
+
+    expect(find.text('没有找到匹配的图片'), findsOneWidget);
+    // 方式区里的切换按钮必须还在：原来它只随结果卡渲染，零命中就整块没了。
+    expect(find.text('按文件夹'), findsOneWidget);
+    expect(find.text('按图片'), findsOneWidget);
+
+    await scrollToTop(tester);
+    await tester.tap(find.text('按文件夹'));
+    await tester.pumpAndSettle();
+
+    final last = calls.lastWhere(
+      (request) => request.url.path == '/api/search/path',
+    );
+    expect(last.url.queryParameters['mode'], 'folders');
+    expect(find.text('没有找到对应的文件夹'), findsOneWidget);
+    // 空态里也留了「改看图片」的出路。
+    expect(find.widgetWithText(FilledButton, '改看图片'), findsOneWidget);
   });
 
   testWidgets('文件夹卡片三段命中区：封面看详情 / 中间复制目录名 / 右侧复制完整路径', (tester) async {

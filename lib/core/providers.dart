@@ -13,6 +13,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'api_client.dart';
 import 'app_settings.dart';
+import 'auto_reconnect.dart';
 import 'gallery_api.dart';
 import 'library_api.dart';
 import 'schedule.dart';
@@ -45,18 +46,93 @@ final appSettingsProvider = NotifierProvider<AppSettingsNotifier, AppSettings>(
   AppSettingsNotifier.new,
 );
 
-/// 后端客户端：只在服务地址 / Token 真的变了才重建，
+/// 后端客户端：只在服务地址 / 令牌 / SPKI pin 真的变了才重建，
 /// 改切换动画、改轮播间隔不会把连接与已加载的图一起丢掉。
+///
+/// v1.72 起额外挂两件事：
+/// - **SPKI pinning**：设置里已确认的指纹随客户端重建生效；
+/// - **认证失败回流**：401（invalid_token / token_expired / device_revoked）
+///   与 403 password_change_required 由 [sessionStateProvider] 接管，
+///   应用层据此把用户送回配对 / 改密页。
 final apiClientProvider = Provider<ApiClient>((ref) {
-  final (baseUrl, token) = ref.watch(
+  final (baseUrl, token, spkiPin) = ref.watch(
     appSettingsProvider.select(
-      (settings) => (settings.baseUrl, settings.token),
+      (settings) => (settings.baseUrl, settings.token, settings.spkiPin),
     ),
   );
-  final client = ApiClient(baseUrl: baseUrl, token: token);
+  final client = ApiClient(
+    baseUrl: baseUrl,
+    token: token,
+    spkiPin: spkiPin,
+    onAuthFailure: (error) {
+      if (error.needsPasswordChange) {
+        ref.read(sessionStateProvider.notifier).requirePasswordChange();
+      } else {
+        ref.read(sessionStateProvider.notifier).requireReauth();
+      }
+    },
+    // 统一的重发现入口：任何页面、任何接口的网络失败都走这里，新增功能
+    // 不必各自再接一遍。AutoReconnect 自带 30s 冷却 + in-flight 去重，
+    // 且用自己的一次性客户端做校验（不挂这个回调），不会递归触发。
+    onNetworkFailure: () {
+      unawaited(
+        AutoReconnect.attempt(
+          settings: ref.read(appSettingsProvider),
+          onSave: ref.read(appSettingsProvider.notifier).save,
+        ),
+      );
+    },
+  );
   ref.onDispose(client.close);
   return client;
 });
+
+/// 会话状态：应用根据此在「主界面 / 配对页 / 改密页」之间切换。
+///
+/// - [SessionState.ok]：正常；
+/// - [SessionState.reauth]：凭据失效（401 / 指纹不符），回配对页；
+/// - [SessionState.passwordChangeRequired]：临时密码登录后被要求改密。
+enum SessionState { ok, reauth, passwordChangeRequired }
+
+class SessionNotifier extends Notifier<SessionState> {
+  @override
+  SessionState build() => SessionState.ok;
+
+  void requireReauth() => state = SessionState.reauth;
+
+  void requirePasswordChange() => state = SessionState.passwordChangeRequired;
+
+  /// 配对 / 登录成功后调用，回到主界面。
+  void restore() => state = SessionState.ok;
+}
+
+final sessionStateProvider = NotifierProvider<SessionNotifier, SessionState>(
+  SessionNotifier.new,
+);
+
+/// 签名 URL 保鲜轮次（前端需求 §2.3）。
+///
+/// v1.72 媒体签名 **5 分钟有效**，协议要求「剩余有效期 <4 分钟即刷新、
+/// 不长期缓存 URL」。这里用一个全局心跳代替每个页面各自记时：
+/// 持有 briefs 的页面 watch 它，变了就按当前 ids 重拉一次元数据换新签名。
+/// 3.5 分钟一轮：留 1.5 分钟余量，避免踩在过期边界上。
+class MediaEpochNotifier extends Notifier<int> {
+  Timer? _timer;
+
+  @override
+  int build() {
+    _timer = Timer.periodic(
+      const Duration(minutes: 3, seconds: 30),
+      (_) => state++,
+    );
+    ref.onDispose(() => _timer?.cancel());
+    return 0;
+  }
+}
+
+final mediaEpochProvider = NotifierProvider<MediaEpochNotifier, int>(
+  MediaEpochNotifier.new,
+);
 
 final galleryApiProvider = Provider<GalleryApi>(
   (ref) => GalleryApi(ref.watch(apiClientProvider)),

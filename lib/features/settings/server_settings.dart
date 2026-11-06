@@ -14,6 +14,8 @@ import '../../models/health.dart';
 import '../../models/scan.dart';
 import '../../models/tag.dart';
 
+import 'runtime_fields.dart';
+
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
 /// 设置页的服务端部分（前端需求 2 · 设置）：
@@ -261,7 +263,6 @@ class _AppRuntimeSettingsSectionState extends State<AppRuntimeSettingsSection> {
     'model_intra_threads': '模型线程数（算子内）',
     'model_inter_threads': '模型线程数（算子间）',
     'model_idle_unload_minutes': '模型空闲卸载时间',
-    'model_preload_on_start': '启动时预加载模型',
     'model_concurrency': '推理并发度',
     'model_max_queue': '推理排队上限',
     // 后端语义是「单类型」worker 数（4 类 × 4 = 总 16 并发），不能写成总并发。
@@ -324,7 +325,6 @@ class _AppRuntimeSettingsSectionState extends State<AppRuntimeSettingsSection> {
     'thumb_prefetch_level',
     'thumb_cache_limit_bytes',
     'model_concurrency',
-    'model_preload_on_start',
     'search_min_score',
     'suggest_min_score',
     'preference_half_life_days',
@@ -541,6 +541,37 @@ class _AppRuntimeSettingsSectionState extends State<AppRuntimeSettingsSection> {
       if (_unitLabel(field.unit) != null) _unitLabel(field.unit)!,
     ].join(' · ');
     final changed = _draft[field.key] != _values[field.key];
+
+    // 三个高频参数给专用控件：手打 cron / IANA 时区 / 十位数字节数都太费劲。
+    switch (field.key) {
+      case 'scan_cron':
+        return ScanCronField(
+          label: _fieldLabel(field.key),
+          value: '${_draft[field.key] ?? ''}',
+          hint: '${field.description} · $hint',
+          changed: changed,
+          onChanged: (value) => setState(() => _draft[field.key] = value),
+        );
+      case 'scan_timezone':
+        return TimezoneField(
+          label: _fieldLabel(field.key),
+          value: '${_draft[field.key] ?? ''}',
+          hint: '${field.description} · $hint',
+          changed: changed,
+          onChanged: (value) => setState(() => _draft[field.key] = value),
+        );
+      case 'thumb_cache_limit_bytes':
+        return ByteSizeField(
+          label: _fieldLabel(field.key),
+          value: _draft[field.key] is num
+              ? (_draft[field.key] as num).round()
+              : int.tryParse('${_draft[field.key]}'),
+          hint: '${field.description} · $hint',
+          changed: changed,
+          describe: (v) => _formatBytes(v),
+          onChanged: (value) => setState(() => _draft[field.key] = value),
+        );
+    }
 
     if (field.isBool) {
       return SwitchListTile(
@@ -1037,7 +1068,8 @@ class _VocabularySectionState extends ConsumerState<VocabularySection> {
       if (!mounted) return;
       setState(() => _busy = false);
       _bump();
-      _snack('已保存「${edited.tag}」，文本向量会按新编码重算');
+      // 编码文本 / 模板改动后的向量重建与绑定重算由后端负责，客户端只保存。
+      _snack('已保存「${edited.tag}」');
     } on ApiException catch (e) {
       if (!mounted) return;
       setState(() => _busy = false);

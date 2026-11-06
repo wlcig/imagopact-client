@@ -7,6 +7,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:imagopact/core/api_client.dart';
 import 'package:imagopact/core/app_settings.dart';
+import 'package:imagopact/core/discovery.dart';
 import 'package:imagopact/core/providers.dart';
 import 'package:imagopact/core/theme.dart';
 import 'package:imagopact/features/settings/settings_page.dart';
@@ -87,12 +88,6 @@ void main() {
                   'description': '推理并发度',
                 },
                 {
-                  'key': 'model_preload_on_start',
-                  'type': 'boolean',
-                  'default': false,
-                  'description': '启动时预加载模型',
-                },
-                {
                   'key': 'thumb_cache_limit_bytes',
                   'type': 'integer',
                   'default': 5368709120,
@@ -114,7 +109,6 @@ void main() {
           return _json({
             'data': {
               'model_concurrency': 2,
-              'model_preload_on_start': false,
               'thumb_cache_limit_bytes': 5368709120,
             },
           });
@@ -128,6 +122,11 @@ void main() {
               'auto_tag_enabled': true,
               'updated_at': '2026-10-05T16:37:18.610163+08:00',
             },
+          });
+        }
+        if (path == '/api/settings/tag-vocabulary/reembed') {
+          return _json({
+            'data': {'ok': true},
           });
         }
         if (path.startsWith('/api/settings/tag-vocabulary/') &&
@@ -208,6 +207,15 @@ void main() {
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
 
+    // 首启落点是发现页，它启动即自动探测：两条广播通道换成空结果，
+    // 免得在桌面环境里真发多播包（mDNS 的 reusePort 在 Windows 上直接抛错）。
+    DiscoveryService.debugMdnsOverride = (_) => const [];
+    DiscoveryService.debugUdpOverride = (_) => const [];
+    addTearDown(() {
+      DiscoveryService.debugMdnsOverride = null;
+      DiscoveryService.debugUdpOverride = null;
+    });
+
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
@@ -232,9 +240,12 @@ void main() {
   testWidgets('首启（还没填地址 / Token）不请求服务端设置', (tester) async {
     await pump(tester, client(), settings: const AppSettings(), firstRun: true);
 
+    // 首启落点是「局域网发现 / 配对页」，不是设置首页：
+    // 它只发免凭据的探测请求，不会去拉运行参数 / 服务状态。
     expect(calls, isEmpty);
     expect(find.text('运行参数'), findsNothing);
     expect(find.text('服务状态'), findsNothing);
+    expect(find.text('发现服务'), findsOneWidget);
   });
 
   testWidgets('设置首页只有入口，零网络请求', (tester) async {
@@ -267,12 +278,16 @@ void main() {
     expect(find.text('未加载（按需加载） · onnx · 768 维 · 并发 2'), findsOneWidget);
   });
 
-  testWidgets('只把改动过的运行参数 PUT 回去', (tester) async {
+  testWidgets('缩略图上限改成容量点选，只把改动过的运行参数 PUT 回去', (tester) async {
     await pump(tester, client());
     await open(tester, '运行参数');
 
-    // model_preload_on_start 属于常用项，直接可见（标题显示中文名）。
-    await tester.tap(find.widgetWithText(SwitchListTile, '启动时预加载模型'));
+    // 不再手打字节数：常用容量是 chip，点一下即 10 GB。
+    expect(find.widgetWithText(TextField, '缩略图缓存上限'), findsNothing);
+    final chip = find.widgetWithText(ChoiceChip, '10 GB');
+    await tester.ensureVisible(chip);
+    await tester.pumpAndSettle();
+    await tester.tap(chip);
     await tester.pumpAndSettle();
 
     final button = find.textContaining('保存运行参数');
@@ -286,7 +301,7 @@ void main() {
       (request) =>
           request.method == 'PUT' && request.url.path == '/api/settings/app',
     );
-    expect(jsonDecode(put.body), {'model_preload_on_start': true});
+    expect(jsonDecode(put.body), {'thumb_cache_limit_bytes': 10737418240});
     expect(find.textContaining('运行参数已保存'), findsOneWidget);
   });
 
@@ -296,7 +311,6 @@ void main() {
 
     // 常用项标题是中文名，不再是英文 key。
     expect(find.text('推理并发度'), findsOneWidget);
-    expect(find.text('启动时预加载模型'), findsOneWidget);
     expect(find.text('model_concurrency'), findsNothing);
 
     // bytes 项（常用）：默认值与范围转成 GB/TB，单位中文。
@@ -453,6 +467,16 @@ void main() {
       'embedding_text': '毛茸茸的兔耳朵',
       'prompt_template': '',
     });
+    // 向量重建与绑定重算由后端在 PATCH 里负责，客户端不再补调 reembed。
+    expect(
+      calls.where(
+        (request) =>
+            request.method == 'POST' &&
+            request.url.path == '/api/settings/tag-vocabulary/reembed',
+      ),
+      isEmpty,
+      reason: '客户端只保存，重算交给后端',
+    );
     expect(find.textContaining('已保存「兔女郎」'), findsOneWidget);
   });
 }

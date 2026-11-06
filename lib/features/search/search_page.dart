@@ -9,12 +9,16 @@ import 'package:lucide_icons_flutter/lucide_icons.dart';
 import '../../core/api_client.dart';
 import '../../core/gallery_api.dart';
 import '../../core/keyboard.dart';
+import '../../core/media_refresh.dart';
+import '../../core/media_url.dart';
 import '../../core/providers.dart';
 import '../../core/theme.dart';
 import '../../core/thumb_size.dart';
 import '../../models/image_brief.dart';
+import '../../widgets/id_thumb.dart';
 import '../../widgets/drag_through.dart';
 import '../../widgets/grid_thumb.dart';
+import '../../widgets/pager_bar.dart';
 import '../detail/image_detail_page.dart';
 
 /// 搜索方式：先点卡片选中一种（默认语义），再点「搜索」执行。
@@ -286,6 +290,9 @@ class _SearchPageState extends ConsumerState<SearchPage> {
       setState(() => _loading = true);
       await _fetch(_cursors[_cursors.length - 2], popCursor: true);
     }
+    // 翻页后把结果区拉回视野顶部：分页条在页面底部，不回顶就得手动
+    // 往上划一整屏才知道新一页长什么样。
+    if (!_loading) _revealResults();
   }
 
   Future<void> _fetch(
@@ -307,53 +314,9 @@ class _SearchPageState extends ConsumerState<SearchPage> {
       return;
     }
     try {
-      final SuggestionPage page;
-      String? note;
-      switch (mode) {
-        case SearchMode.path:
-          page = await _api.searchPath(
-            _query.text.trim(),
-            limit: _pageSize,
-            cursor: cursor,
-          );
-        case SearchMode.semantic:
-          page = await _api.searchSemantic(
-            _query.text.trim(),
-            limit: _pageSize,
-            cursor: cursor,
-          );
-        case SearchMode.hybrid:
-          final result = await _api.searchHybrid(
-            _query.text.trim(),
-            limit: _pageSize,
-            cursor: cursor,
-          );
-          page = SuggestionPage(
-            ids: result.ids,
-            cursor: result.cursor,
-            total: result.total,
-          );
-          note = result.degraded ? '向量覆盖率不足，本次已退化为路径搜索' : null;
-        case SearchMode.image:
-          final bytes = _imageBytes;
-          final id = _imageId;
-          if (bytes != null) {
-            page = await _api.searchByUpload(
-              bytes,
-              _imageName ?? 'query.jpg',
-              limit: _pageSize,
-              cursor: cursor,
-            );
-          } else if (id != null) {
-            page = await _api.searchByImageId(
-              id,
-              limit: _pageSize,
-              cursor: cursor,
-            );
-          } else {
-            throw ApiException('invalid_param', '还没有选择查询图片');
-          }
-      }
+      final result = await _queryPage(cursor);
+      final page = result.page;
+      final note = result.note;
       final briefs = await _api.batchBriefs(page.ids);
       if (!mounted || gen != _generation) return;
       setState(() {
@@ -377,6 +340,70 @@ class _SearchPageState extends ConsumerState<SearchPage> {
         _nextCursor = null;
         _resultTotal = 0;
       });
+    }
+  }
+
+  /// 取一页原始结果（还没换 brief）。抽出来是为了让「跳页补游标」和正常
+  /// 翻页走同一套口径——换 limit 或换分支都可能让页边界漂移。
+  Future<({SuggestionPage page, String? note})> _queryPage(
+    String? cursor, {
+    int? limit,
+  }) async {
+    final size = limit ?? _pageSize;
+    switch (_mode) {
+      case SearchMode.path:
+        return (
+          page: await _api.searchPath(
+            _query.text.trim(),
+            limit: size,
+            cursor: cursor,
+          ),
+          note: null,
+        );
+      case SearchMode.semantic:
+        return (
+          page: await _api.searchSemantic(
+            _query.text.trim(),
+            limit: size,
+            cursor: cursor,
+          ),
+          note: null,
+        );
+      case SearchMode.hybrid:
+        final result = await _api.searchHybrid(
+          _query.text.trim(),
+          limit: size,
+          cursor: cursor,
+        );
+        return (
+          page: SuggestionPage(
+            ids: result.ids,
+            cursor: result.cursor,
+            total: result.total,
+          ),
+          note: result.degraded ? '向量覆盖率不足，本次已退化为路径搜索' : null,
+        );
+      case SearchMode.image:
+        final bytes = _imageBytes;
+        final id = _imageId;
+        if (bytes != null) {
+          return (
+            page: await _api.searchByUpload(
+              bytes,
+              _imageName ?? 'query.jpg',
+              limit: size,
+              cursor: cursor,
+            ),
+            note: null,
+          );
+        }
+        if (id != null) {
+          return (
+            page: await _api.searchByImageId(id, limit: size, cursor: cursor),
+            note: null,
+          );
+        }
+        throw ApiException('invalid_param', '还没有选择查询图片');
     }
   }
 
@@ -477,6 +504,19 @@ class _SearchPageState extends ConsumerState<SearchPage> {
       ),
     );
   }
+
+  /// 签名过期（401）时按 id 换新签名 URL。
+  ///
+  /// 媒体签名只有 5 分钟 TTL，而搜索结果里的 briefs 是搜出来那一刻的快照。
+  /// 放着不管的话，过期后页面上每张图都会 401，且**每次重建都重发一次
+  /// 请求**——就是「一滑动后台就一堆请求」。这里换新 URL 后在同一个缓存键
+  /// 内重试，图片自动恢复，缓存也不分裂。
+  Future<MediaRef?> _refreshThumbRef(int imageId) => refreshSignedThumb(
+    client: _client,
+    api: _api,
+    imageId: imageId,
+    size: thumbGridSize,
+  );
 
   // ---------------- 构建 ----------------
 
@@ -688,6 +728,49 @@ class _SearchPageState extends ConsumerState<SearchPage> {
             height: 1.5,
           ),
         ),
+        // 路径搜索的「按图片 / 按文件夹」放在这里而不是结果卡片里：
+        // 原来这组开关只随结果卡渲染，零命中时整块消失——用户搜不到东西
+        // 反而切换不了视图，只能改关键词再试，正好卡在最需要切换的时刻。
+        if (mode == SearchMode.path) ...[
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              const Text(
+                '结果形态',
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  color: AppColors.textSecondary,
+                ),
+              ),
+              const SizedBox(width: 10),
+              _viewToggle(
+                '按文件夹',
+                LucideIcons.folder,
+                _folderView,
+                () => _switchFolderView(true),
+              ),
+              const SizedBox(width: 8),
+              _viewToggle(
+                '按图片',
+                LucideIcons.images,
+                !_folderView,
+                () => _switchFolderView(false),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Text(
+            _folderView
+                ? '只列「全部关键词都命中同一级目录」的文件夹（更深层子目录合并计数），点一下复制完整路径。'
+                : '逐词模糊召回图片，命中词数多的排前面。',
+            style: const TextStyle(
+              fontSize: 11.5,
+              height: 1.4,
+              color: AppColors.textTertiary,
+            ),
+          ),
+        ],
       ],
     );
   }
@@ -841,7 +924,10 @@ class _SearchPageState extends ConsumerState<SearchPage> {
           _stateSliver(
             icon: LucideIcons.folderX,
             title: '没有找到对应的文件夹',
-            message: '文件夹模式要求关键词全部命中同一级目录；换成更短的词，或切到「按图片」模糊查。',
+            message: '文件夹模式要求关键词全部命中同一级目录；换成更短的词，或改用「按图片」模糊查。',
+            // 零命中时也给一条出路：直接切视图重查，不必回去改关键词。
+            onRetry: () => _switchFolderView(false),
+            retryLabel: '改看图片',
           ),
         ];
       }
@@ -869,7 +955,14 @@ class _SearchPageState extends ConsumerState<SearchPage> {
         _stateSliver(
           icon: LucideIcons.searchX,
           title: '没有找到匹配的图片',
-          message: '换一种说法，或改用其它搜索方式。',
+          message: _resultMode == SearchMode.path
+              ? '换一种说法，或改用「按文件夹」看有没有同名目录。'
+              : '换一种说法，或改用其它搜索方式。',
+          // 路径搜索零命中：同样是「最需要切换视图」的时刻，直接给按钮。
+          onRetry: _resultMode == SearchMode.path
+              ? () => _switchFolderView(true)
+              : null,
+          retryLabel: '改看文件夹',
         ),
       ];
     }
@@ -929,6 +1022,7 @@ class _SearchPageState extends ConsumerState<SearchPage> {
             return _ResultCard(
               brief: brief,
               client: _client,
+              onExpired: () => _refreshThumbRef(brief.id),
               onTap: () => _openDetail(brief.id),
             );
           }, childCount: _items.length),
@@ -967,9 +1061,10 @@ class _SearchPageState extends ConsumerState<SearchPage> {
                   width: 56,
                   height: 56,
                   child: cover > 0
-                      ? GridThumb(
-                          uri: _client.thumbUri(cover, size: thumbBackdropSize),
-                          headers: _client.imageHeaders,
+                      ? IdThumb(
+                          imageId: cover,
+                          client: _client,
+                          size: thumbBackdropSize,
                           errorBuilder: (context, error, stack) =>
                               _folderIcon(),
                         )
@@ -1110,35 +1205,14 @@ class _SearchPageState extends ConsumerState<SearchPage> {
               ],
             ),
             if (resultMode == SearchMode.path) ...[
-              const SizedBox(height: 8),
-              Row(
-                children: [
-                  _viewToggle(
-                    '按文件夹',
-                    LucideIcons.folder,
-                    _folderView,
-                    () => _switchFolderView(true),
-                  ),
-                  const SizedBox(width: 8),
-                  _viewToggle(
-                    '按图片',
-                    LucideIcons.images,
-                    !_folderView,
-                    () => _switchFolderView(false),
-                  ),
-                ],
-              ),
-              if (_folderView) ...[
-                const SizedBox(height: 6),
-                const Text(
-                  '只列「全部关键词都命中同一级目录」的文件夹（更深层子目录合并计数），点一下复制完整路径。',
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    height: 1.4,
-                    color: AppColors.textTertiary,
-                  ),
+              const SizedBox(height: 6),
+              Text(
+                _resultFolder ? '视图：按文件夹' : '视图：按图片',
+                style: const TextStyle(
+                  fontSize: 11.5,
+                  color: AppColors.textTertiary,
                 ),
-              ],
+              ),
             ],
             if (stale) ...[
               const SizedBox(height: 6),
@@ -1304,51 +1378,37 @@ class _SearchPageState extends ConsumerState<SearchPage> {
 
   /// 分页条：一张贴底的卡片，上一页 / 页码 / 下一页。
   Widget _pager() {
+    final size = _resultFolder ? _folderPageSize : _pageSize;
+    final pages = _resultTotal > 0 ? (_resultTotal / size).ceil() : null;
     return Padding(
       padding: const EdgeInsets.fromLTRB(20, 6, 20, 12),
       child: _card(
         radius: 20,
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-          child: Row(
+          child: Column(
             children: [
-              TextButton.icon(
-                onPressed: _loading || _cursors.length <= 1
-                    ? null
-                    : () => _turnPage(false),
-                icon: const Icon(LucideIcons.chevronLeft, size: 18),
-                label: const Text('上一页'),
+              PagerBar(
+                page: _pageIndex + 1,
+                pageCount: pages,
+                total: _resultTotal > 0 ? _resultTotal : null,
+                pageSize: size,
+                loading: _loading,
+                dense: true,
+                onPrev: _cursors.length <= 1 ? null : () => _turnPage(false),
+                onNext: _nextCursor == null ? null : () => _turnPage(true),
               ),
-              Expanded(
-                child: Center(
-                  child: Text(
-                    _resultFolder
-                        ? (_resultTotal > 0
-                              ? '第 ${_pageIndex + 1} 页 · '
-                                    '本页 ${_folders.length} / 共 $_resultTotal 个文件夹'
-                              : '第 ${_pageIndex + 1} 页 · '
-                                    '本页 ${_folders.length} 个文件夹')
-                        : (_resultTotal > 0
-                              ? '第 ${_pageIndex + 1} 页 · '
-                                    '本页 ${_items.length} / 共 $_resultTotal 张'
-                              : '第 ${_pageIndex + 1} 页 · 本页 ${_items.length} 张'),
-                    style: const TextStyle(
-                      fontSize: 12,
-                      color: AppColors.textSecondary,
-                    ),
-                  ),
+              const SizedBox(height: 4),
+              Text(
+                _resultFolder
+                    ? '本页 ${_folders.length} 个文件夹'
+                        '${_resultTotal > 0 ? ' · 共 $_resultTotal 个' : ''}'
+                    : '本页 ${_items.length} 张'
+                        '${_resultTotal > 0 ? ' · 共 $_resultTotal 张' : ''}',
+                style: const TextStyle(
+                  fontSize: 12,
+                  color: AppColors.textTertiary,
                 ),
-              ),
-              FilledButton.tonalIcon(
-                onPressed: _loading || _nextCursor == null
-                    ? null
-                    : () => _turnPage(true),
-                style: FilledButton.styleFrom(
-                  minimumSize: const Size(0, 40),
-                  padding: const EdgeInsets.symmetric(horizontal: 14),
-                ),
-                icon: const Icon(LucideIcons.chevronRight, size: 18),
-                label: const Text('下一页'),
               ),
             ],
           ),
@@ -1471,11 +1531,10 @@ class _BenchmarkThumb extends StatelessWidget {
     if (data != null) {
       child = Image.memory(data, fit: BoxFit.cover, gaplessPlayback: true);
     } else if (id != null) {
-      child = Image.network(
-        client.thumbUri(id, size: thumbGridSize).toString(),
-        headers: client.imageHeaders,
-        fit: BoxFit.cover,
-        gaplessPlayback: true,
+      child = IdThumb(
+        imageId: id,
+        client: client,
+        size: thumbGridSize,
         errorBuilder: (context, error, stack) => const Icon(
           LucideIcons.imageOff,
           size: 20,
@@ -1509,15 +1568,18 @@ class _ResultCard extends StatelessWidget {
     required this.brief,
     required this.client,
     required this.onTap,
+    this.onExpired,
   });
 
   final ImageBrief brief;
   final ApiClient client;
   final VoidCallback onTap;
 
+  /// 签名过期（401）时换新 URL；同一缓存键内重试，图片自动恢复。
+  final Future<MediaRef?> Function()? onExpired;
+
   @override
   Widget build(BuildContext context) {
-    final dpr = MediaQuery.devicePixelRatioOf(context);
     return Card(
       elevation: 0,
       margin: EdgeInsets.zero,
@@ -1532,27 +1594,18 @@ class _ResultCard extends StatelessWidget {
         child: Stack(
           fit: StackFit.expand,
           children: [
-            LayoutBuilder(
-              builder: (context, constraints) {
-                // 按格子的物理像素解码，避免 800 档原尺寸铺满整页缓存。
-                final width = constraints.maxWidth;
-                return Image.network(
-                  client.thumbUri(brief.id, size: thumbGridSize).toString(),
-                  headers: client.imageHeaders,
-                  fit: BoxFit.cover,
-                  gaplessPlayback: true,
-                  cacheWidth: width.isFinite && width > 0
-                      ? (width * dpr).round()
-                      : null,
-                  errorBuilder: (context, error, stack) => const Center(
-                    child: Icon(
-                      LucideIcons.imageOff,
-                      color: AppColors.textTertiary,
-                      size: 28,
-                    ),
-                  ),
-                );
-              },
+            // GridThumb 内部按格子物理像素解码，避免 800 档原尺寸铺满整页缓存。
+            GridThumb(
+              ref: MediaUrls.thumbOf(brief, client, size: thumbGridSize),
+              client: client,
+              onExpired: onExpired,
+              errorBuilder: (context, error, stack) => const Center(
+                child: Icon(
+                  LucideIcons.imageOff,
+                  color: AppColors.textTertiary,
+                  size: 28,
+                ),
+              ),
             ),
             const Positioned(
               left: 0,

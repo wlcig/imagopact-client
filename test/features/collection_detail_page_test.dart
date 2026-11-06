@@ -122,7 +122,7 @@ void main() {
     expect(find.text('#5'), findsNothing);
 
     expect(find.text('共 10 张 · 第 1 / 3 页'), findsOneWidget);
-    expect(find.text('第 1 / 3 页 · 共 10 张'), findsOneWidget);
+    expect(find.text('第 1 页 / 共 3 页 · 还剩 2 页'), findsOneWidget);
     expect(pagerButtonEnabled(tester, collectionPrevPageKey), isFalse);
     expect(pagerButtonEnabled(tester, collectionNextPageKey), isTrue);
   });
@@ -141,7 +141,7 @@ void main() {
     expect(find.text('#5'), findsOneWidget);
     expect(find.text('#8'), findsOneWidget);
     expect(find.text('#1'), findsNothing);
-    expect(find.text('第 2 / 3 页 · 共 10 张'), findsOneWidget);
+    expect(find.text('第 2 页 / 共 3 页 · 还剩 1 页'), findsOneWidget);
     expect(pagerButtonEnabled(tester, collectionPrevPageKey), isTrue);
   });
 
@@ -157,12 +157,12 @@ void main() {
     expect(find.text('#9'), findsOneWidget);
     expect(find.text('#12'), findsNothing);
     expect(pagerButtonEnabled(tester, collectionNextPageKey), isFalse);
-    expect(find.text('第 3 / 3 页 · 共 10 张'), findsOneWidget);
+    expect(find.text('第 3 页 / 共 3 页 · 最后一页'), findsOneWidget);
 
     await tester.tap(find.byKey(collectionPrevPageKey));
     await tester.pumpAndSettle();
     expect(batchCalls.last, [5, 6, 7, 8]);
-    expect(find.text('第 2 / 3 页 · 共 10 张'), findsOneWidget);
+    expect(find.text('第 2 页 / 共 3 页 · 还剩 1 页'), findsOneWidget);
   });
 
   testWidgets('滚动到底不会自动加载下一页（必须点按钮）', (tester) async {

@@ -194,13 +194,14 @@ void main() {
     expect(data['ids'], isEmpty);
   });
 
-  test('地址漏了 http:// 时自动补全，而不是抛 FormatException', () async {
-    // 平板上手输「192.168.2.11:8082」很常见。原样交给 Uri.parse 会抛
+  test('地址漏了 scheme 时补 https 而不是抛 FormatException', () async {
+    // v1.72 起服务端只有 TLS 8443、无明文端口：平板上手输「192.168.2.11:8443」
+    // 很常见，要按 https 补全。原样交给 Uri.parse 会抛
     //   FormatException: Scheme not starting with alphabetic character
-    // 而 _send 不接这个异常 → 首启页「测试连接」按钮永久禁用、列表永久 loading。
+    // 而 _send 不接这个异常 → 首启页「探测」按钮永久禁用、列表永久 loading。
     late Uri seen;
     final client = ApiClient(
-      baseUrl: ' 192.168.2.11:8082/ ',
+      baseUrl: ' 192.168.2.11:8443/ ',
       token: 'secret',
       httpClient: MockClient((request) async {
         seen = request.url;
@@ -212,9 +213,9 @@ void main() {
 
     await client.getData('/api/health');
 
-    expect(seen.scheme, 'http');
+    expect(seen.scheme, 'https');
     expect(seen.host, '192.168.2.11');
-    expect(seen.port, 8082);
+    expect(seen.port, 8443);
     expect(seen.path, '/api/health');
   });
 
@@ -237,5 +238,270 @@ void main() {
         ),
       ),
     );
+  });
+
+  // ---------------- v1.72 认证 / 设备 ----------------
+
+  test('login 不带 Authorization 头（公开接口，空 Bearer 会被当成畸形凭据）', () async {
+    late http.Request seen;
+    final client = clientWith(
+      MockClient((request) async {
+        seen = request;
+        return jsonResponse({
+          'data': {
+            'token': 'ipt_abc',
+            'token_hint': 'cabc',
+            'expires_at': '2026-11-23T21:00:00+08:00',
+            'replaced': true,
+            'password_change_required': false,
+            'device_id': 'flutter-1234',
+          },
+        });
+      }),
+    );
+
+    final result = await client.login('pw', deviceId: 'flutter-1234', deviceName: '平板', appVersion: 'flutter-1.0.0');
+
+    expect(seen.url.path, '/api/auth/login');
+    expect(seen.headers.containsKey('Authorization'), isFalse);
+    final body = jsonDecode(seen.body) as Map<String, dynamic>;
+    expect(body['device_id'], 'flutter-1234');
+    expect(body['device_name'], '平板');
+    expect(body['app_version'], 'flutter-1.0.0');
+    expect(body['password'], 'pw');
+    expect(result.token, 'ipt_abc');
+    expect(result.tokenHint, 'cabc');
+    expect(result.replaced, isTrue);
+    expect(result.expiresAt, isNotNull);
+  });
+
+  test('discover 解析实例身份', () async {
+    final client = clientWith(
+      MockClient(
+        (_) async => jsonResponse({
+          'data': {
+            'instance_id': '756f17e570fb48b1dacf7707070ccbc3',
+            'instance_name': 'imagopact',
+            'api_version': '1.72.2',
+            'auth_scheme': 'password',
+            'password_set': true,
+            'tls_port': 8443,
+          },
+        }),
+      ),
+    );
+
+    final info = await client.discover();
+
+    expect(info.instanceId, '756f17e570fb48b1dacf7707070ccbc3');
+    expect(info.instanceName, 'imagopact');
+    expect(info.apiVersion, '1.72.2');
+    expect(info.authScheme, 'password');
+    expect(info.passwordSet, isTrue);
+    expect(info.tlsPort, 8443);
+    expect(info.isSupported, isTrue);
+  });
+
+  test('devices 列表解析（devices 包装 + current 标记）', () async {
+    final client = clientWith(
+      MockClient(
+        (_) async => jsonResponse({
+          'data': {
+            'devices': [
+              {
+                'device_id': 'flutter-1234',
+                'device_name': '小米平板',
+                'token_hint': 'cabc',
+                'app_version': 'flutter-1.0.0',
+                'created_at': '2026-10-24T21:00:00+08:00',
+                'expires_at': '2026-11-23T21:00:00+08:00',
+                'last_seen_at': '2026-10-24T21:30:00+08:00',
+                'last_seen_ip': '192.168.2.33',
+                'revoked_at': null,
+                'current': true,
+              },
+            ],
+          },
+        }),
+      ),
+    );
+
+    final devices = await client.devices();
+
+    expect(devices, hasLength(1));
+    expect(devices.first.deviceId, 'flutter-1234');
+    expect(devices.first.current, isTrue);
+    expect(devices.first.isRevoked, isFalse);
+    expect(devices.first.lastSeenIp, '192.168.2.33');
+  });
+
+  test('revokeDevice 走 DELETE /api/devices/{id}', () async {
+    late Uri seen;
+    final client = clientWith(
+      MockClient((request) async {
+        seen = request.url;
+        return jsonResponse({'data': {'revoked': true}});
+      }),
+    );
+
+    await client.revokeDevice('flutter-1234');
+
+    expect(seen.path, '/api/devices/flutter-1234');
+    expect(seen.queryParameters.isEmpty, isTrue);
+  });
+
+  test('401 token_expired / device_revoked 触发 onAuthFailure', () async {
+    for (final code in ['token_expired', 'device_revoked', 'invalid_token']) {
+      ApiException? failure;
+      final client = ApiClient(
+        baseUrl: 'https://nas:8443',
+        token: 'ipt_stale',
+        onAuthFailure: (e) => failure = e,
+        httpClient: MockClient(
+          (_) async => jsonResponse({
+            'error': {'code': code, 'message': '凭据失效'},
+          }, 401),
+        ),
+      );
+
+      await expectLater(
+        client.getData('/api/images'),
+        throwsA(isA<ApiException>()),
+      );
+      expect(failure, isNotNull, reason: code);
+      expect(failure!.code, code);
+      expect(failure!.requiresReauth, isTrue);
+    }
+  });
+
+  test('403 password_change_required 也触发 onAuthFailure（分流到改密页）', () async {
+    ApiException? failure;
+    final client = ApiClient(
+      baseUrl: 'https://nas:8443',
+      token: 'ipt_temp',
+      onAuthFailure: (e) => failure = e,
+      httpClient: MockClient(
+        (_) async => jsonResponse({
+          'error': {'code': 'password_change_required', 'message': '需要先修改密码'},
+        }, 403),
+      ),
+    );
+
+    await expectLater(
+      client.getData('/api/images'),
+      throwsA(isA<ApiException>()),
+    );
+    expect(failure, isNotNull);
+    expect(failure!.needsPasswordChange, isTrue);
+    expect(failure!.requiresReauth, isTrue);
+  });
+
+  test('auth_locked 429 带上 Retry-After 倒计时', () async {
+    final client = clientWith(
+      MockClient(
+        (_) async => http.Response(
+          jsonEncode({
+            'error': {'code': 'auth_locked', 'message': '登录失败过多，已锁定'},
+          }),
+          429,
+          headers: {'retry-after': '600', 'content-type': 'application/json'},
+        ),
+      ),
+    );
+
+    await expectLater(
+      client.login('pw', deviceId: 'd'),
+      throwsA(
+        isA<ApiException>()
+            .having((e) => e.isAuthLocked, 'isAuthLocked', true)
+            .having((e) => e.retryAfterSeconds, 'retryAfterSeconds', 600),
+      ),
+    );
+  });
+
+  test('signature_expired / invalid_signature 错误码可识别', () async {
+    for (final (code, probe) in [
+      ('signature_expired', (ApiException e) => e.isSignatureExpired),
+      ('invalid_signature', (ApiException e) => e.isInvalidSignature),
+    ]) {
+      final client = clientWith(
+        MockClient(
+          (_) async => jsonResponse({
+            'error': {'code': code, 'message': '签名失效'},
+          }, 401),
+        ),
+      );
+      await expectLater(
+        client.getData('/api/images/1/file'),
+        throwsA(
+          isA<ApiException>().having(probe, 'probe', true),
+        ),
+      );
+    }
+  });
+
+  group('网络失败回调（统一接自动重发现）', () {
+    ApiClient clientThrowing(
+      Object error,
+      void Function() onNetworkFailure,
+    ) => ApiClient(
+      baseUrl: 'https://nas:8443',
+      token: 't',
+      httpClient: MockClient((_) async => throw error),
+      onNetworkFailure: onNetworkFailure,
+    );
+
+    test('连接层失败触发一次', () async {
+      var failures = 0;
+      final client = clientThrowing(
+        http.ClientException('Connection refused'),
+        () => failures++,
+      );
+      await expectLater(client.getData('/x'), throwsA(isA<ApiException>()));
+      expect(failures, 1);
+    });
+
+    test('服务可达但返回业务错误时不触发（500 / 401）', () async {
+      var failures = 0;
+      for (final status in [500, 401]) {
+        final client = ApiClient(
+          baseUrl: 'https://nas:8443',
+          token: 't',
+          httpClient: MockClient(
+            (_) async => jsonResponse({
+              'error': {'code': 'internal', 'message': 'boom'},
+            }, status),
+          ),
+          onNetworkFailure: () => failures++,
+        );
+        await expectLater(client.getData('/x'), throwsA(isA<ApiException>()));
+      }
+      expect(failures, 0);
+    });
+
+    test('地址格式错误不触发（配置问题，不是网络不通）', () async {
+      var failures = 0;
+      final client = ApiClient(
+        baseUrl: 'https://nas:8443',
+        token: 't',
+        httpClient: MockClient((_) async => throw const FormatException()),
+        onNetworkFailure: () => failures++,
+      );
+      await expectLater(client.getData('/x'), throwsA(isA<ApiException>()));
+      expect(failures, 0);
+    });
+
+    test('回调自己抛异常不会盖掉原始网络错误', () async {
+      final client = clientThrowing(
+        http.ClientException('down'),
+        () => throw StateError('callback boom'),
+      );
+      await expectLater(
+        client.getData('/x'),
+        throwsA(
+          isA<ApiException>().having((e) => e.isNetworkIssue, 'network', true),
+        ),
+      );
+    });
   });
 }

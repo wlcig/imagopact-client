@@ -1,6 +1,10 @@
 import 'package:flutter/widgets.dart';
 
+import '../models/image_brief.dart';
+import '../widgets/signed_media_image.dart';
+import 'api_client.dart';
 import 'app_settings.dart';
+import 'media_url.dart';
 
 /// 后端支持的缩略图档位（`/api/images/:id/thumb?size=`）。
 const int thumbBackdropSize = 200;
@@ -23,9 +27,10 @@ int browseThumbSize(BuildContext context, BrowseThumbLevel level) =>
 /// 轮播统一的图片 provider。
 ///
 /// 两个作用：
-/// 1. 让**预取**和**正式显示**拿到同一个 `ImageCache` key。`NetworkImage` 只按
-///    url + headers 做键，`ResizeImage` 会额外带上解码尺寸——两边必须走同一个
-///    构造函数，否则预取下来的图和显示时要的图在缓存里是两份，等于没预取。
+/// 1. 让**预取**和**正式显示**拿到同一个 `ImageCache` key。provider 的相等性
+///    只看 [MediaRef.cacheKey]（与签名 URL 的 exp/sig 无关，URL 轮换不失效
+///    缓存），`ResizeImage` 会额外带上解码尺寸——两边必须走同一个
+///    构造参数，否则预取下来的图和显示时要的图在缓存里是两份，等于没预取。
 /// 2. 用 [ResizeImage] 把**解码尺寸**卡在屏幕物理宽度。后端 `size` 是长边像素，
 ///    比屏幕窄的屏拿 1600 档就是白解码；`allowUpscaling: false` 保证小档位
 ///    不会被放大解码（省流档不会反而更吃内存）。
@@ -34,11 +39,12 @@ int browseThumbSize(BuildContext context, BrowseThumbLevel level) =>
 /// 直接 80MB——这类图两三张就能把默认 100MB 的 imageCache 打满，
 /// 之后每次翻页都在「淘汰-重解码」之间抖。
 ImageProvider browseThumbImage({
-  required Uri uri,
-  required Map<String, String> headers,
+  required MediaRef ref,
+  required ApiClient client,
   required BuildContext context,
+  Future<MediaRef?> Function()? onExpired,
 }) {
-  final provider = NetworkImage(uri.toString(), headers: headers);
+  final provider = SignedMediaImage(client: client, ref: ref, onExpired: onExpired);
   final media = MediaQuery.maybeOf(context);
   if (media == null) return provider;
   final px = (media.size.width * media.devicePixelRatio).round();
@@ -55,27 +61,35 @@ ImageProvider browseThumbImage({
 /// 2. 给动图套 [ResizeImage] 会让每一帧都缩一次，CPU 代价比省下的内存更贵，
 ///    表现为抖帧 / 卡顿（与详情页 `isAnimated` 的处理口径一致）。
 ImageProvider browseDisplayImage({
-  required Uri thumbUri,
-  required Uri originalUri,
+  required MediaRef thumbRef,
+  required MediaRef originalRef,
   required bool isAnimated,
-  required Map<String, String> headers,
+  required ApiClient client,
   required BuildContext context,
+  Future<MediaRef?> Function()? onExpired,
 }) {
   if (isAnimated) {
-    return NetworkImage(originalUri.toString(), headers: headers);
+    return SignedMediaImage(client: client, ref: originalRef, onExpired: onExpired);
   }
-  return browseThumbImage(uri: thumbUri, headers: headers, context: context);
+  return browseThumbImage(
+    ref: thumbRef,
+    client: client,
+    context: context,
+    onExpired: onExpired,
+  );
 }
 
-/// 原图预览的解码长边上限。
+/// 「快速看一眼原图」的解码长边上限（浏览页长按预览 / 缩放窗默认值）。
 ///
-/// 详情页 / 缩放窗看的是「原图」，但原图像素往往远大于屏幕：24MP 是
-/// 6000×4000，按原尺寸解码就是 6000×4000×4B ≈ 92MB —— 一张就能把默认
-/// 100MB 的 imageCache 冲空，返回浏览页后每翻一页都在重新下载解码。
+/// 24MP 是 6000×4000，按原尺寸解码就是 6000×4000×4B ≈ 92MB —— 一张就能
+/// 把默认 64MB 的 imageCache 冲空，返回浏览页后每翻一页都在重新下载解码。
 /// 夹到 2560（约 20MB/张）后，2.6 倍放大依然够看清，且不会挤掉缩略图缓存。
 ///
+/// **详情页不用这个上限**：那里是「看原图」的正式入口，夹了就等于在客户端
+/// 做了一次降采样，放大看细节会发糊（见 `image_detail_page._OriginalViewer`）。
+///
 /// 动图不要用这个上限：`cacheWidth` 会让每一帧都缩一次，CPU 代价比省下的
-/// 内存更贵，表现为动图卡顿。
+/// 内存更贵。
 const int kOriginalDecodeCap = 2560;
 
 /// 网格 / 卡片小图的解码宽度：按格子的物理像素算，再量化到固定档。
@@ -105,13 +119,41 @@ const List<int> _decodeSteps = [320, 480, 640, 800, 1200];
 /// 不设 `allowUpscaling: false`：这里的大小由布局决定，本来就是「缩到格子
 /// 尺寸」，没有放大解码的场景，保持与 `Image.network(cacheWidth:)` 同键。
 ImageProvider gridThumbImage({
-  required Uri uri,
-  required Map<String, String> headers,
+  required MediaRef ref,
+  required ApiClient client,
   required double logicalWidth,
   required double devicePixelRatio,
+  Future<MediaRef?> Function()? onExpired,
 }) {
-  final provider = NetworkImage(uri.toString(), headers: headers);
+  final provider = SignedMediaImage(client: client, ref: ref, onExpired: onExpired);
   final px = gridDecodeWidth(logicalWidth, devicePixelRatio);
   if (px == 0) return provider;
   return ResizeImage(provider, width: px);
+}
+
+/// 网格小图按 [ImageBrief] 取 provider：签名 URL 优先（v1.72）。
+///
+/// [onBriefRefresh] 在签名失效（401）时重拉该 brief 换新 URL；
+/// 不传则靠 `mediaEpochProvider` 的定期刷新兜底。
+ImageProvider gridThumbImageOf({
+  required ImageBrief brief,
+  required ApiClient client,
+  required double logicalWidth,
+  required double devicePixelRatio,
+  int size = thumbGridSize,
+  Future<ImageBrief?> Function(int imageId)? onBriefRefresh,
+}) {
+  Future<MediaRef?> onExpired() async {
+    if (onBriefRefresh == null) return null;
+    final fresh = await onBriefRefresh(brief.id);
+    return fresh == null ? null : MediaUrls.thumbOf(fresh, client, size: size);
+  }
+
+  return gridThumbImage(
+    ref: MediaUrls.thumbOf(brief, client, size: size),
+    client: client,
+    logicalWidth: logicalWidth,
+    devicePixelRatio: devicePixelRatio,
+    onExpired: onBriefRefresh == null ? null : onExpired,
+  );
 }

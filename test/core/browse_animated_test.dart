@@ -1,9 +1,11 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:imagopact/core/api_client.dart';
+import 'package:imagopact/core/media_url.dart';
 import 'package:imagopact/core/thumb_size.dart';
 import 'package:imagopact/features/browse/widgets/photo_stage.dart';
 import 'package:imagopact/models/image_brief.dart';
+import 'package:imagopact/widgets/signed_media_image.dart';
 
 /// 浏览窗口的动图：`/thumb` 对 GIF 只回**首帧静图**，用它当大图就永远不动。
 /// 动图必须走 `/file`，且不能夹解码尺寸（每帧都缩一次会明显掉帧）。
@@ -28,38 +30,57 @@ void main() {
 
   ApiClient client() => ApiClient(baseUrl: 'http://nas:8082', token: 't');
 
+  ImageBrief briefOf(int id, {bool isAnimated = false}) => ImageBrief(
+    id: id,
+    width: 480,
+    height: 480,
+    orientation: 'square',
+    isAnimated: isAnimated,
+    ext: isAnimated ? 'gif' : 'jpg',
+  );
+
   testWidgets('动图：走原图 /file，且不做 ResizeImage 夹尺寸', (tester) async {
     await pumpContext(tester);
     final api = client();
+    final brief = briefOf(7, isAnimated: true);
 
     final provider = browseDisplayImage(
-      thumbUri: api.thumbUri(7, size: thumbFullSize),
-      originalUri: api.fileUri(7),
+      thumbRef: MediaUrls.thumbOf(brief, api, size: thumbFullSize),
+      originalRef: MediaUrls.fileOf(brief, api),
       isAnimated: true,
-      headers: api.imageHeaders,
+      client: api,
       context: ctx,
     );
 
-    expect(provider, isA<NetworkImage>());
-    expect((provider as NetworkImage).url, 'http://nas:8082/api/images/7/file');
+    // v1.72：provider 是 SignedMediaImage（缓存键与签名无关），URL 在 ref.uri。
+    expect(provider, isA<SignedMediaImage>());
+    final signed = provider as SignedMediaImage;
+    expect(signed.ref.uri.toString(), 'http://nas:8082/api/images/7/file');
+    // 缓存键不带签名参数：URL 轮换不会让缓存失效。
+    expect(signed.ref.cacheKey, 'file:7');
   });
 
   testWidgets('静图：仍走缩略图，并按屏幕宽度夹解码尺寸', (tester) async {
     await pumpContext(tester);
     final api = client();
+    final brief = briefOf(7);
 
     final provider = browseDisplayImage(
-      thumbUri: api.thumbUri(7, size: thumbFullSize),
-      originalUri: api.fileUri(7),
+      thumbRef: MediaUrls.thumbOf(brief, api, size: thumbFullSize),
+      originalRef: MediaUrls.fileOf(brief, api),
       isAnimated: false,
-      headers: api.imageHeaders,
+      client: api,
       context: ctx,
     );
 
     expect(provider, isA<ResizeImage>());
     final resize = provider as ResizeImage;
-    final inner = resize.imageProvider as NetworkImage;
-    expect(inner.url, contains('/api/images/7/thumb'));
+    final inner = resize.imageProvider;
+    expect(inner, isA<SignedMediaImage>());
+    expect(
+      (inner as SignedMediaImage).ref.uri.toString(),
+      contains('/api/images/7/thumb'),
+    );
     // 1200 逻辑像素 × dpr 1 → 夹到 1200，不会去解码 1600 档原尺寸。
     expect(resize.width, 1200);
   });
@@ -67,14 +88,7 @@ void main() {
   testWidgets('PhotoStage 对动图确实请求 /file（大图层）', (tester) async {
     await pumpContext(tester);
     final api = client();
-    final brief = ImageBrief(
-      id: 42,
-      width: 480,
-      height: 480,
-      orientation: 'square',
-      isAnimated: true,
-      ext: 'gif',
-    );
+    final brief = briefOf(42, isAnimated: true);
 
     await tester.pumpWidget(
       MaterialApp(
@@ -93,11 +107,11 @@ void main() {
     final urls = [
       for (final image in tester.widgetList<Image>(find.byType(Image)))
         for (final provider in [image.image])
-          if (provider is NetworkImage)
-            provider.url
+          if (provider is SignedMediaImage)
+            provider.ref.uri.toString()
           else if (provider is ResizeImage &&
-              provider.imageProvider is NetworkImage)
-            (provider.imageProvider as NetworkImage).url,
+              provider.imageProvider is SignedMediaImage)
+            (provider.imageProvider as SignedMediaImage).ref.uri.toString(),
     ];
     // 大图必须命中 /file；缩略图只能作为垫底（200 档）存在。
     expect(urls, contains('http://nas:8082/api/images/42/file'));

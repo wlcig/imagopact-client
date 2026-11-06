@@ -97,6 +97,7 @@ class ScanStageCounters {
     this.missing = 0,
     this.moved = 0,
     this.deleted = 0,
+    this.skipped = 0,
   });
 
   final int scanned;
@@ -106,6 +107,11 @@ class ScanStageCounters {
   final int moved;
   final int deleted;
 
+  /// 扫到但未入库的文件数（后端 v1.72.1）。
+  /// 对账用：`scanned - (新增 + 更新 + 已有行) ≈ skipped`，
+  /// 解释「已扫描 69972、子任务却只有 69969」的差额。
+  final int skipped;
+
   factory ScanStageCounters.fromJson(Map<String, dynamic> json) =>
       ScanStageCounters(
         scanned: (json['scanned'] as num?)?.toInt() ?? 0,
@@ -114,6 +120,7 @@ class ScanStageCounters {
         missing: (json['missing'] as num?)?.toInt() ?? 0,
         moved: (json['moved'] as num?)?.toInt() ?? 0,
         deleted: (json['deleted'] as num?)?.toInt() ?? 0,
+        skipped: (json['skipped'] as num?)?.toInt() ?? 0,
       );
 }
 
@@ -123,10 +130,13 @@ class ScanStatus {
     this.job,
     this.scan = const ScanStageCounters(),
     this.color = const StageCounter(),
+    this.phash = const StageCounter(),
     this.embedding = const StageCounter(),
     this.tag = const StageCounter(),
     this.finalizeTotal = 0,
     this.finalizeDone = 0,
+    this.processingTotalCount = 0,
+    this.processingElapsedSeconds,
     this.etaSeconds,
     this.elapsedSeconds,
     this.updatedAt,
@@ -136,12 +146,20 @@ class ScanStatus {
   final ScanJobBrief? job;
   final ScanStageCounters scan;
   final StageCounter color;
+
+  /// 感知哈希阶段计数（后端 v1.71.0 起）。与色彩 / 向量 / 打标并行的
+  /// 第四个处理阶段，漏掉它会让「处理」进度少算一段。
+  final StageCounter phash;
   final StageCounter embedding;
   final StageCounter tag;
   final int finalizeTotal;
   final int finalizeDone;
 
-  /// 处理阶段预计剩余秒数（后端算不出时为空）。
+  /// 本次处理阶段的总图片数（后端 `processing.total`）。
+  final int processingTotalCount;
+
+  /// 处理阶段已耗时（后端 `processing.elapsed_seconds`；未进入不输出）。
+  final int? processingElapsedSeconds;
   final int? etaSeconds;
 
   /// 当前任务已耗时秒数。
@@ -150,15 +168,26 @@ class ScanStatus {
 
   bool get scanning => job?.scanning ?? false;
 
-  bool get processing => color.pending + embedding.pending + tag.pending > 0;
+  bool get processing =>
+      color.pending + phash.pending + embedding.pending + tag.pending > 0;
 
-  bool get busy => scanning || processing || finalizeDone < finalizeTotal;
+  /// 是否有任务在跑（含排队、扫描、处理、收尾）。
+  ///
+  /// 历史坑：任务已 cancelled / failed 后，各阶段计数器可能残留非零
+  /// pending——只看计数会让 `busy` 永远为真，界面一直停在「取消中…」。
+  /// 终态任务一律视为不忙。
+  bool get busy {
+    final brief = job;
+    if (brief != null && !brief.active) return false;
+    return scanning || processing || finalizeDone < finalizeTotal;
+  }
 
-  /// 「处理」总进度：色彩 / 向量 / 打标三段合起来。
+  /// 「处理」总进度：色彩 / 感知哈希 / 向量 / 打标四段合起来。
   StageCounter get processingTotal => StageCounter(
-    pending: color.pending + embedding.pending + tag.pending,
-    done: color.done + embedding.done + tag.done,
-    failed: color.failed + embedding.failed + tag.failed,
+    pending:
+        color.pending + phash.pending + embedding.pending + tag.pending,
+    done: color.done + phash.done + embedding.done + tag.done,
+    failed: color.failed + phash.failed + embedding.failed + tag.failed,
   );
 
   factory ScanStatus.fromJson(Map<String, dynamic> json) {
@@ -175,10 +204,13 @@ class ScanStatus {
         (json['scan'] as Map?)?.cast<String, dynamic>() ?? const {},
       ),
       color: part('color'),
+      phash: part('phash'),
       embedding: part('embedding'),
       tag: part('tag'),
       finalizeTotal: (finalizing['total'] as num?)?.toInt() ?? 0,
       finalizeDone: (finalizing['recomputed'] as num?)?.toInt() ?? 0,
+      processingTotalCount: (processing['total'] as num?)?.toInt() ?? 0,
+      processingElapsedSeconds: (processing['elapsed_seconds'] as num?)?.toInt(),
       // 顶层与 processing 同值，取任一。
       etaSeconds: ((json['eta_seconds'] ?? processing['eta_seconds']) as num?)
           ?.toInt(),
@@ -203,6 +235,7 @@ class ScanJob {
     this.missingCount = 0,
     this.movedCount = 0,
     this.deletedCount = 0,
+    this.skippedCount = 0,
     this.metadataCount = 0,
     this.embeddedCount = 0,
     this.taggedCount = 0,
@@ -231,6 +264,10 @@ class ScanJob {
   final int missingCount;
   final int movedCount;
   final int deletedCount;
+
+  /// 扫到但未入库的文件数（魔数校验失败 + 登记出错，v1.72.1 起）。
+  /// 明细见 `GET /api/scan/jobs/{id}/skipped`。
+  final int skippedCount;
   final int metadataCount;
   final int embeddedCount;
   final int taggedCount;
@@ -245,6 +282,7 @@ class ScanJob {
   String get triggerLabel => switch (triggerType) {
     'schedule' => '定时',
     'reprocess' => '重处理',
+    'auto' => '自动',
     _ => '手动',
   };
 
@@ -276,6 +314,7 @@ class ScanJob {
     missingCount: (json['missing_count'] as num?)?.toInt() ?? 0,
     movedCount: (json['moved_count'] as num?)?.toInt() ?? 0,
     deletedCount: (json['deleted_count'] as num?)?.toInt() ?? 0,
+    skippedCount: (json['skipped_count'] as num?)?.toInt() ?? 0,
     metadataCount: (json['metadata_count'] as num?)?.toInt() ?? 0,
     embeddedCount: (json['embedded_count'] as num?)?.toInt() ?? 0,
     taggedCount: (json['tagged_count'] as num?)?.toInt() ?? 0,
@@ -361,5 +400,111 @@ class AppSettingField {
         max: json['max'] as num?,
         unit: json['unit'] as String?,
         description: '${json['description'] ?? ''}',
+      );
+}
+
+/// 一条「扫到但未入库」的文件明细（`model.ScanSkippedFile`）。
+class ScanSkippedFile {
+  const ScanSkippedFile({
+    this.id = 0,
+    this.scanJobId = 0,
+    this.filePath = '',
+    this.reason = '',
+    this.detail = '',
+    this.createdAt = '',
+  });
+
+  final int id;
+  final int scanJobId;
+  final String filePath;
+
+  /// 原因类别：`corrupt`（扩展名是图片但魔数校验未通过）/ `error`（登记或读取出错）。
+  final String reason;
+
+  /// 具体原因。
+  final String detail;
+  final String createdAt;
+
+  bool get corrupt => reason == 'corrupt';
+
+  /// 原因中文标签。
+  String get reasonLabel => switch (reason) {
+    'corrupt' => '损坏',
+    'error' => '出错',
+    _ => reason.isEmpty ? '未知' : reason,
+  };
+
+  factory ScanSkippedFile.fromJson(Map<String, dynamic> json) =>
+      ScanSkippedFile(
+        id: (json['id'] as num?)?.toInt() ?? 0,
+        scanJobId: (json['scan_job_id'] as num?)?.toInt() ?? 0,
+        filePath: (json['file_path'] as String?) ?? '',
+        reason: (json['reason'] as String?) ?? '',
+        detail: (json['detail'] as String?) ?? '',
+        createdAt: (json['created_at'] as String?) ?? '',
+      );
+}
+
+/// 一页未入库文件明细（`GET /api/scan/jobs/{id}/skipped`，或便捷入口
+/// `GET /api/scan/skipped` 自动取最近一次已结束的扫描任务）。
+class ScanSkippedFilesPage {
+  const ScanSkippedFilesPage({
+    this.items = const [],
+    this.total = 0,
+    this.skippedCount = 0,
+    this.truncated = false,
+    this.scanJobId = 0,
+    this.scanJobStatus = '',
+    this.detailIncomplete = false,
+    this.cursor,
+  });
+
+  final List<ScanSkippedFile> items;
+
+  /// 明细行数（≤500，超过部分不留痕）。
+  final int total;
+
+  /// 本任务 skipped_count（计数永远准确，与 [total] 的差值即未留痕部分）。
+  final int skippedCount;
+
+  /// 明细被 500 条保留上限截断时为 true（total 已顶到 500 且仍少于
+  /// skippedCount）。
+  final bool truncated;
+
+  /// 明细所属的扫描任务 id；0 表示还没有任何扫描历史。
+  final int scanJobId;
+
+  /// 该任务的状态：success / cancelled / failed。
+  final String scanJobStatus;
+
+  /// 计数大于明细行数、但**不是**截断造成：任务跑在明细功能（v1.72.13）
+  /// 之前的版本上，只留下了 skipped_count，没有任何文件路径。
+  final bool detailIncomplete;
+  final String? cursor;
+
+  bool get hasHistory => scanJobId > 0;
+
+  /// 任务状态中文标签。
+  String get scanJobStatusLabel => switch (scanJobStatus) {
+    'success' => '已完成',
+    'cancelled' => '已取消',
+    'failed' => '失败',
+    'running' => '进行中',
+    _ => scanJobStatus,
+  };
+
+  factory ScanSkippedFilesPage.fromJson(Map<String, dynamic> json) =>
+      ScanSkippedFilesPage(
+        items: [
+          for (final raw in (json['items'] as List?) ?? const [])
+            ScanSkippedFile.fromJson((raw as Map).cast<String, dynamic>()),
+        ],
+        total: (json['total'] as num?)?.toInt() ?? 0,
+        skippedCount: (json['skipped_count'] as num?)?.toInt() ?? 0,
+        truncated: (json['truncated'] as bool?) ?? false,
+        scanJobId: (json['scan_job_id'] as num?)?.toInt() ?? 0,
+        scanJobStatus: (json['scan_job_status'] as String?) ?? '',
+        detailIncomplete: (json['detail_incomplete'] as bool?) ?? false,
+        cursor: json['cursor'] as String?,
       );
 }

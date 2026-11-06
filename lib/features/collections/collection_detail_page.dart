@@ -8,12 +8,15 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/api_client.dart';
 import '../../core/gallery_api.dart';
 import '../../core/library_api.dart';
+import '../../core/media_refresh.dart';
+import '../../core/media_url.dart';
 import '../../core/providers.dart';
 import '../../core/theme.dart';
-import '../../core/thumb_size.dart';
 import '../../models/collection.dart';
 import '../../models/image_brief.dart';
 import '../../widgets/grid_thumb.dart';
+import '../../widgets/id_thumb.dart';
+import '../../widgets/pager_bar.dart';
 import '../common/text_prompt_dialog.dart';
 import '../detail/image_detail_page.dart';
 
@@ -400,6 +403,22 @@ class _CollectionDetailPageState extends ConsumerState<CollectionDetailPage> {
     );
   }
 
+  /// 签名过期（401）时按 id 换新签名 URL，同一缓存键内重试。
+  Future<MediaRef?> _refreshThumbRef(int imageId) => refreshSignedThumb(
+    client: _client,
+    api: _gallery,
+    imageId: imageId,
+    size: 800,
+  );
+
+  /// 已加载成员里按 id 找 brief（播放页 / 封面复用签名 URL 用）。
+  ImageBrief? _briefOf(int id) {
+    for (final brief in _members) {
+      if (brief.id == id) return brief;
+    }
+    return null;
+  }
+
   void _play() {
     final detail = _detail;
     if (detail == null || _memberIds.isEmpty) return;
@@ -410,6 +429,8 @@ class _CollectionDetailPageState extends ConsumerState<CollectionDetailPage> {
           ids: List.of(_memberIds),
           intervalSeconds: detail.playInterval,
           mode: detail.playMode,
+          // 已加载页的 brief 直接复用（带签名 URL）；没加载的自己拉详情。
+          briefsOf: _briefOf,
         ),
       ),
     );
@@ -510,6 +531,7 @@ class _CollectionDetailPageState extends ConsumerState<CollectionDetailPage> {
                   return _MemberTile(
                     brief: brief,
                     client: _client,
+                    onExpired: () => _refreshThumbRef(brief.id),
                     onTap: () => _openImage(brief),
                     onRemove: () => _removeMember(brief),
                   );
@@ -562,12 +584,11 @@ class _CollectionDetailPageState extends ConsumerState<CollectionDetailPage> {
                 height: 96,
                 child: cover == null
                     ? const _HeroCoverPlaceholder()
-                    : Image.network(
-                        _client.thumbUri(cover, size: thumbGridSize).toString(),
-                        headers: _client.imageHeaders,
-                        fit: BoxFit.cover,
-                        cacheWidth: 320,
-                        gaplessPlayback: true,
+                    : IdThumb(
+                        imageId: cover,
+                        client: _client,
+                        brief: _briefOf(cover),
+                        decodeWidth: 320,
                         errorBuilder: (context, error, stack) =>
                             const _HeroCoverPlaceholder(),
                       ),
@@ -723,6 +744,7 @@ class _CollectionDetailPageState extends ConsumerState<CollectionDetailPage> {
                 return _ExclusionTile(
                   brief: brief,
                   client: _client,
+                  onExpired: () => _refreshThumbRef(brief.id),
                   onUndo: () => _undoExclusion(brief),
                 );
               },
@@ -763,45 +785,17 @@ class _CollectionDetailPageState extends ConsumerState<CollectionDetailPage> {
     final pages = _pageCount;
     final atFirst = _page <= 1;
     final atLast = _page >= pages;
-    final pageLabel = _pageLoading
-        ? '第 $_page / $pages 页 · 加载中…'
-        : '第 $_page / $pages 页';
-    return Row(
+    // 成员 id 已全部在内存里，任意页都能直接取，不用逐页走。
+    return PagerBar(
       key: collectionPagerKey,
-      mainAxisAlignment: MainAxisAlignment.center,
-      children: [
-        OutlinedButton.icon(
-          key: collectionPrevPageKey,
-          onPressed: (atFirst || _pageLoading)
-              ? null
-              : () => _goToPage(_page - 1),
-          icon: const Icon(LucideIcons.chevronLeft, size: 18),
-          label: const Text('上一页'),
-        ),
-        const SizedBox(width: 14),
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-          decoration: BoxDecoration(
-            color: AppColors.surface,
-            borderRadius: BorderRadius.circular(999),
-            border: Border.all(color: AppColors.outline),
-          ),
-          child: Text(
-            '$pageLabel · 共 $_total 张',
-            style: const TextStyle(
-              fontSize: 12.5,
-              color: AppColors.textSecondary,
-            ),
-          ),
-        ),
-        const SizedBox(width: 14),
-        FilledButton.icon(
-          key: collectionNextPageKey,
-          onPressed: (atLast || _pageLoading) ? null : () => _goToPage(_page + 1),
-          icon: const Icon(LucideIcons.chevronRight, size: 18),
-          label: const Text('下一页'),
-        ),
-      ],
+      prevKey: collectionPrevPageKey,
+      nextKey: collectionNextPageKey,
+      page: _page,
+      pageCount: pages,
+      total: _total,
+      loading: _pageLoading,
+      onPrev: atFirst ? null : () => _goToPage(_page - 1),
+      onNext: atLast ? null : () => _goToPage(_page + 1),
     );
   }
 
@@ -992,12 +986,16 @@ class _MemberTile extends StatelessWidget {
     required this.client,
     required this.onTap,
     required this.onRemove,
+    this.onExpired,
   });
 
   final ImageBrief brief;
   final ApiClient client;
   final VoidCallback onTap;
   final VoidCallback onRemove;
+
+  /// 签名过期（401）时换新 URL；同一缓存键内重试，图片自动恢复。
+  final Future<MediaRef?> Function()? onExpired;
 
   @override
   Widget build(BuildContext context) {
@@ -1012,8 +1010,9 @@ class _MemberTile extends StatelessWidget {
             fit: StackFit.expand,
             children: [
               GridThumb(
-                uri: client.thumbUri(brief.id, size: 800),
-                headers: client.imageHeaders,
+                ref: MediaUrls.thumbOf(brief, client, size: 800),
+                client: client,
+                onExpired: onExpired,
                 errorBuilder: (context, error, stack) => const ColoredBox(
                   color: AppColors.surfaceHigh,
                   child: Center(
@@ -1097,11 +1096,15 @@ class _ExclusionTile extends StatelessWidget {
     required this.brief,
     required this.client,
     required this.onUndo,
+    this.onExpired,
   });
 
   final ImageBrief brief;
   final ApiClient client;
   final VoidCallback onUndo;
+
+  /// 签名过期（401）时换新 URL；同一缓存键内重试，图片自动恢复。
+  final Future<MediaRef?> Function()? onExpired;
 
   @override
   Widget build(BuildContext context) {
@@ -1117,8 +1120,9 @@ class _ExclusionTile extends StatelessWidget {
                 fit: StackFit.expand,
                 children: [
                   GridThumb(
-                    uri: client.thumbUri(brief.id, size: 800),
-                    headers: client.imageHeaders,
+                    ref: MediaUrls.thumbOf(brief, client, size: 800),
+                    client: client,
+                    onExpired: onExpired,
                     errorBuilder: (context, error, stack) => const ColoredBox(
                       color: AppColors.surfaceHigh,
                       child: Center(
@@ -1185,6 +1189,7 @@ class _CollectionPlayerPage extends StatefulWidget {
     required this.ids,
     required this.intervalSeconds,
     required this.mode,
+    required this.briefsOf,
   });
 
   final ApiClient client;
@@ -1193,6 +1198,9 @@ class _CollectionPlayerPage extends StatefulWidget {
 
   /// sequence / random。
   final String mode;
+
+  /// 按 id 找已加载的 brief（没有返回 null，由 _PlayerThumb 自己拉详情）。
+  final ImageBrief? Function(int id) briefsOf;
 
   @override
   State<_CollectionPlayerPage> createState() => _CollectionPlayerPageState();
@@ -1282,12 +1290,10 @@ class _CollectionPlayerPageState extends State<_CollectionPlayerPage> {
               controller: _controller,
               onPageChanged: _onPageChanged,
               itemCount: widget.ids.length,
-              itemBuilder: (context, index) => GridThumb(
-                uri: widget.client.thumbUri(
-                  widget.ids[index],
-                  size: thumbGridSize,
-                ),
-                headers: widget.client.imageHeaders,
+              itemBuilder: (context, index) => IdThumb(
+                imageId: widget.ids[index],
+                client: widget.client,
+                brief: widget.briefsOf(widget.ids[index]),
                 errorBuilder: (context, error, stack) => const Center(
                   child: Icon(
                     LucideIcons.imageOff,
