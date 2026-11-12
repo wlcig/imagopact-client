@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
+import '../../../widgets/capsule_toast.dart';
 import '../../../core/api_client.dart';
 import '../../../core/app_settings.dart';
 import '../../discovery/discovery_page.dart';
@@ -316,9 +317,7 @@ class _ConnectionSettingsPageState
   // ---------------- 局域网发现 ----------------
 
   void _snack(String text) {
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(content: Text(text)));
+    showCapsuleToast(context, text);
   }
 
   @override

@@ -111,6 +111,33 @@ void main() {
       expect(only().method, 'GET');
       expect(only().url.path, '/api/search/path');
       expect(only().url.queryParameters['q'], 'IMG_2043');
+      expect(only().url.queryParameters['mode'], 'images');
+    });
+
+    test('路径搜索：page 页码下推与分页字段解析（v1.74.3）', () async {
+      final api = GalleryApi(
+        clientWith(
+          (_) => {
+            'data': {
+              'ids': [11, 12],
+              'cursor': 'p2',
+              'total': 90,
+              'page': 1,
+              'page_size': 48,
+              'total_pages': 2,
+            },
+          },
+        ),
+      );
+
+      final page = await api.searchPath('IMG_2043', page: 1);
+
+      expect(only().url.queryParameters['page'], '1');
+      expect(only().url.queryParameters.containsKey('cursor'), isFalse);
+      expect(page.page, 1);
+      expect(page.pageSize, 48);
+      expect(page.totalPages, 2);
+      expect(page.cursor, 'p2');
     });
 
     test('按文件夹：mode=folders 与 v1.68 的 cover_image_id', () async {
@@ -257,6 +284,7 @@ void main() {
                   'embedding_prompt': '一张含有星空的图片',
                   'embedded_at': '2026-10-05T16:56:16.360613+08:00',
                   'sort_order': 0,
+                  'min_score': 0.18,
                 },
               ],
             },
@@ -267,11 +295,27 @@ void main() {
       final items = await api.vocabulary();
       expect(items.single.enabled, isFalse);
       expect(items.single.embedded, isTrue);
+      // v1.74.1 行级快照：min_score 随条目下发。
+      expect(items.single.minScore, 0.18);
 
       await api.updateVocabulary(1, enabled: true);
       expect(seen.last.method, 'PATCH');
       expect(seen.last.url.path, '/api/settings/tag-vocabulary/1');
       expect(body(seen.last), {'enabled': true});
+    });
+
+    test('修改候选：返回 tag_job，min_score 按需提交', () async {
+      final api = LibraryApi(
+        clientWith(
+          (_) => {'data': {'id': 7, 'updated': true, 'tag_job': 'rebind'}},
+        ),
+      );
+
+      final tagJob = await api.updateVocabulary(7, minScore: 0.25);
+
+      expect(tagJob, 'rebind');
+      expect(only().method, 'PATCH');
+      expect(body(only()), {'min_score': 0.25});
     });
   });
 
@@ -297,6 +341,68 @@ void main() {
       expect(page.ids, [5, 4, 3]);
       expect(page.cursor, 'next');
       expect(page.manifestVersion, 61);
+    });
+
+    test('排除列表：v1.74.2 起分页，翻完整个游标', () async {
+      final api = LibraryApi(
+        clientWith((request) {
+          final cursor = request.url.queryParameters['cursor'];
+          return cursor == null
+              ? {
+                  'data': {
+                    'ids': [1, 2],
+                    'cursor': 'c1',
+                    'total': 3,
+                    'page': 1,
+                    'page_size': 200,
+                    'total_pages': 2,
+                  },
+                }
+              : {
+                  'data': {
+                    'ids': [3],
+                    'cursor': null,
+                    'total': 3,
+                    'page': 2,
+                    'page_size': 200,
+                    'total_pages': 2,
+                  },
+                };
+        }),
+      );
+
+      final ids = await api.collectionExclusions(9);
+
+      expect(seen, hasLength(2));
+      expect(seen.first.url.queryParameters['limit'], '200');
+      expect(seen.last.url.queryParameters['cursor'], 'c1');
+      expect(ids, [1, 2, 3]);
+    });
+
+    test('成员列表：page 页码跳页与 cursor 互斥下推', () async {
+      final api = LibraryApi(
+        clientWith(
+          (_) => {
+            'data': {
+              'ids': [7],
+              'cursor': null,
+              'total': 1,
+              'manifest_version': 61,
+              'page': 3,
+              'page_size': 200,
+              'total_pages': 4,
+            },
+          },
+        ),
+      );
+
+      final page = await api.collectionImages(2, page: 3);
+
+      expect(only().url.queryParameters['page'], '3');
+      expect(only().url.queryParameters.containsKey('cursor'), isFalse);
+      expect(page.page, 3);
+      expect(page.pageSize, 200);
+      expect(page.totalPages, 4);
     });
 
     test('取消分组要显式提交 group_name: null', () async {
@@ -424,24 +530,6 @@ void main() {
       expect(status.etaSeconds, 125);
       expect(status.elapsedSeconds, 60);
       expect(status.finalizeDone, 1);
-    });
-
-    test('扫描状态：job 为裸 id（老后端）也能解析', () async {
-      final api = SystemApi(
-        clientWith(
-          (_) => {
-            'data': {
-              'job': 7,
-              'scan': {'scanned': 1},
-            },
-          },
-        ),
-      );
-
-      final status = await api.scanStatus();
-      expect(status.job?.id, 7);
-      // 裸 id 没有 stage，不能据此认为正在扫描。
-      expect(status.scanning, isFalse);
     });
 
     test('运行参数：schema 驱动解析 min / max / 单位', () async {

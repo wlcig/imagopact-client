@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
+import '../../../widgets/capsule_toast.dart';
 import '../../../core/api_client.dart';
 import '../../../core/layout.dart';
 import '../../../core/providers.dart';
@@ -104,19 +105,13 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
       }
       await _load();
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('已下线「${device.deviceName}」')),
-      );
+      showCapsuleToast(context, '已下线「${device.deviceName}」');
     } on ApiException catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(e.display)),
-      );
+      showCapsuleToast(context, e.display, error: true);
     } on Object catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(toApiException(e).display)),
-      );
+      showCapsuleToast(context, toApiException(e).display, error: true);
     } finally {
       if (mounted) setState(() => _revoking = null);
     }

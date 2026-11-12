@@ -11,6 +11,7 @@ import '../../core/system_api.dart';
 import '../../core/theme.dart';
 import '../../models/scan.dart';
 import '../../models/task.dart';
+import '../../widgets/capsule_toast.dart';
 import '../../widgets/pager_bar.dart';
 
 import 'package:lucide_icons_flutter/lucide_icons.dart';
@@ -598,18 +599,7 @@ class _IndexingPageState extends ConsumerState<IndexingPage>
 
   void _snack(String message, {bool error = false}) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(
-        SnackBar(
-          content: Text(
-            message,
-            style: TextStyle(
-              color: error ? AppColors.danger : AppColors.textPrimary,
-            ),
-          ),
-        ),
-      );
+    showCapsuleToast(context, message, error: error);
   }
 
   // ---------------- 构建 ----------------

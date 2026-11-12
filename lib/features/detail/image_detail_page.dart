@@ -1,16 +1,24 @@
+import 'dart:async';
+import 'dart:typed_data';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../core/_diag.dart';
 import '../../core/api_client.dart';
 import '../../core/app_settings.dart';
 import '../../core/feedback.dart';
 import '../../core/gallery_api.dart';
+import '../../core/media_disk_cache.dart';
+import '../../core/media_downloads.dart';
 import '../../core/media_url.dart';
 import '../../core/providers.dart';
 import '../../core/theme.dart';
 import '../../core/thumb_size.dart';
+import '../../core/wallpaper.dart';
 import '../../models/image_detail.dart';
+import '../../widgets/capsule_toast.dart';
 import '../../widgets/signed_media_image.dart';
 import '../browse/widgets/zoom_viewer.dart';
 import '../search/search_page.dart';
@@ -41,6 +49,12 @@ class _ImageDetailPageState extends ConsumerState<ImageDetailPage> {
   ApiException? _error;
   bool _loading = true;
   bool _busy = false;
+
+  /// 壁纸下载 / 写入中：按钮换成转圈，避免用户以为没点动。
+  bool _settingWallpaper = false;
+
+  /// 原图下载进度（0–100）；null = 还没开始下载（缓存命中时一直为 null）。
+  int? _wallpaperPercent;
 
   @override
   void initState() {
@@ -89,21 +103,14 @@ class _ImageDetailPageState extends ConsumerState<ImageDetailPage> {
       _toast('反馈已更新');
     } on ApiException catch (e) {
       if (!mounted) return;
-      _toast('操作失败：${e.message}');
+      _toast('操作失败：${e.message}', error: true);
     } finally {
       if (mounted) setState(() => _busy = false);
     }
   }
 
-  void _toast(String message) {
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(
-        SnackBar(
-          content: Text(message),
-          duration: const Duration(milliseconds: 1400),
-        ),
-      );
+  void _toast(String message, {bool error = false, CapsuleSeverity? severity}) {
+    showCapsuleToast(context, message, error: error, severity: severity);
   }
 
   /// 放大看：复用浏览页那个可缩放窗口（双指缩放 / 双击 2.6 倍 / 复位）。
@@ -139,6 +146,145 @@ class _ImageDetailPageState extends ConsumerState<ImageDetailPage> {
         builder: (_) => SearchPage(initialImageId: detail.id),
       ),
     );
+  }
+
+  /// 把这张图设为**桌面壁纸**。
+  ///
+  /// 取原图而不是缩略图：壁纸要铺满整块屏，最大档缩略图（1600）在 2K 屏上
+  /// 一眼就糊。字节由 [_originalBytesForWallpaper] 取——先翻磁盘缓存，
+  /// 解码和缩放交给原生侧。
+  Future<void> _setWallpaper() async {
+    final detail = _detail;
+    if (detail == null || _settingWallpaper) return;
+    setState(() {
+      _settingWallpaper = true;
+      _wallpaperPercent = null;
+    });
+    try {
+      final bytes = await _originalBytesForWallpaper(
+        detail,
+        onPercent: (percent) {
+          if (!mounted || percent == _wallpaperPercent) return;
+          setState(() => _wallpaperPercent = percent);
+        },
+      );
+      await Wallpaper.set(bytes);
+      if (!mounted) return;
+      _toast('已设为桌面壁纸');
+    } on WallpaperException catch (e) {
+      if (!mounted) return;
+      _toast(e.message, error: true);
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      _toast('设置失败：${e.message}', error: true);
+    } on Object catch (e) {
+      if (!mounted) return;
+      _toast('设置失败：$e', error: true);
+    } finally {
+      if (mounted) {
+        setState(() {
+          _settingWallpaper = false;
+          _wallpaperPercent = null;
+        });
+      }
+    }
+  }
+
+  /// 取这张图的**原图字节**：先翻磁盘缓存，未命中才下载。
+  ///
+  /// 详情页主图走的就是 `fileOfDetail`（原图），[SignedMediaImage] 加载完会把
+  /// 服务端返回的原始编码字节落进 [MediaDiskCache]。所以正常情况下这里必然
+  /// 命中，点「设为壁纸」是一两百毫秒的事。
+  ///
+  /// 之前每次都无条件 `openMedia` 重下一遍原图：NAS 上一张十几 MB 的原图
+  /// 要几十秒，按钮就一直转「设置中…」，观感等同于卡死——而这份字节其实
+  /// 早就躺在盘上了。
+  ///
+  /// [onPercent] 只在**真的走网络**时回调 0–100，缓存命中不会触发；
+  /// 复用主图在途下载时，从订阅那一刻开始报。
+  Future<Uint8List> _originalBytesForWallpaper(
+    ImageDetail detail, {
+    void Function(int percent)? onPercent,
+  }) async {
+    final media = MediaUrls.fileOfDetail(detail, _client);
+    final disk = MediaDiskCache.instance;
+    final diskKey = MediaDiskCache.keyFor(_client.baseUrl, media.cacheKey);
+
+    if (disk != null) {
+      final cached = await disk.read(diskKey);
+      if (cached != null && cached.isNotEmpty) {
+        diag('wallpaper.cache', 'hit ${media.cacheKey} ${cached.length}B');
+        return cached;
+      }
+    }
+    diag(
+      'wallpaper.cache',
+      'miss ${media.cacheKey}，改为下载（disk=${disk == null ? 'null' : 'on'}）',
+    );
+
+    // 兜底下载：详情页主图还没读完（用户手快）或缓存被清过。
+    //
+    // 走 MediaDownloads：主图多半正在下**同一份**字节（同为 `file:<id>`），
+    // 这里直接复用它在途的请求，不再各发一个把带宽对半分——实测能把首次
+    // 等待从 66 秒砍到 30 秒左右。
+    final bytes =
+        await MediaDownloads.fetch(
+          diskKey,
+          (report) async {
+            final resp = await _client
+                .openMedia(media.uri, headers: media.headers)
+                .timeout(
+                  const Duration(seconds: 30),
+                  onTimeout: () =>
+                      throw ApiException('media_timeout', '原图下载超时'),
+                );
+            if (resp.statusCode != 200) {
+              // 错误响应体没用，读完丢掉，别当图片交给解码器。
+              await resp.drain<void>();
+              throw ApiException(
+                'media_${resp.statusCode}',
+                '原图下载失败（HTTP ${resp.statusCode}）',
+              );
+            }
+            // 边收边数：`consolidateHttpClientResponseBytes` 拿不到「卡住」的信号，
+            // 而 NAS 偶发「响应头已回、body 不再流动」，那时按钮会永远停在
+            // 「设置中…」。这里按**事件间隔**判空闲，20 秒没有新数据就认输。
+            final total = resp.contentLength;
+            final chunks = BytesBuilder(copy: false);
+            var received = 0;
+            try {
+              await for (final chunk in resp.timeout(
+                const Duration(seconds: 20),
+              )) {
+                chunks.add(chunk);
+                received += chunk.length;
+                report(received, total > 0 ? total : null);
+              }
+            } on TimeoutException {
+              throw ApiException('media_stalled', '原图传输中断（20 秒没有收到数据）');
+            }
+            final bytes = chunks.takeBytes();
+            if (bytes.isEmpty) {
+              throw ApiException('media_empty', '原图内容为空');
+            }
+            return bytes;
+          },
+          onProgress: (received, total) {
+            if (total == null || total <= 0) return;
+            onPercent?.call(received * 100 ~/ total);
+          },
+        ).timeout(
+          // 复用的可能是别人发起的下载：它的空闲上限不归这里管，
+          // 所以整体再兜一层，最坏情况也不会让按钮永远转下去。
+          const Duration(minutes: 2),
+          onTimeout: () => throw ApiException('media_timeout', '原图下载超时'),
+        );
+    // 顺手落盘：下次设壁纸 / 重开详情页都不必再下这一份。
+    if (disk != null) {
+      unawaited(disk.put(diskKey, bytes, original: true));
+    }
+    diag('wallpaper.cache', 'downloaded ${media.cacheKey} ${bytes.length}B');
+    return bytes;
   }
 
   @override
@@ -211,8 +357,12 @@ class _ImageDetailPageState extends ConsumerState<ImageDetailPage> {
       onFeedback: _setFeedback,
       onImageSearch: _openImageSearch,
       onZoom: _openZoom,
+      // 非 Android 没有壁纸通道，直接不出现这个入口（而不是点了才报错）。
+      onSetWallpaper: Wallpaper.isSupported ? _setWallpaper : null,
+      settingWallpaper: _settingWallpaper,
+      wallpaperPercent: _wallpaperPercent,
       onCopyPath: () {
-        _toast(detail.filePath);
+        _toast(detail.filePath, severity: CapsuleSeverity.info);
       },
     );
 
@@ -437,6 +587,9 @@ class _InfoPanel extends ConsumerWidget {
     required this.onImageSearch,
     required this.onZoom,
     required this.onCopyPath,
+    this.onSetWallpaper,
+    this.settingWallpaper = false,
+    this.wallpaperPercent,
   });
 
   final ImageDetail detail;
@@ -446,6 +599,15 @@ class _InfoPanel extends ConsumerWidget {
   final VoidCallback onImageSearch;
   final VoidCallback onZoom;
   final VoidCallback onCopyPath;
+
+  /// 设为桌面壁纸；为 null 表示当前平台没有这个能力，按钮整颗不出现。
+  final VoidCallback? onSetWallpaper;
+
+  /// 壁纸正在下载 / 写入。
+  final bool settingWallpaper;
+
+  /// 原图下载进度（0–100）；null 表示还没开始下载或走的是磁盘缓存。
+  final int? wallpaperPercent;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -517,7 +679,7 @@ class _InfoPanel extends ConsumerWidget {
             ],
           ),
           const SizedBox(height: 10),
-          // 两个动作入口：以这张图继续搜、点开可缩放的大图窗口。
+          // 三个动作入口：以这张图继续搜、点开可缩放的大图窗口、设为桌面壁纸。
           Row(
             children: [
               Expanded(
@@ -535,6 +697,20 @@ class _InfoPanel extends ConsumerWidget {
                   onPressed: onZoom,
                 ),
               ),
+              if (onSetWallpaper != null) ...[
+                const SizedBox(width: 10),
+                Expanded(
+                  child: _ActionButton(
+                    icon: LucideIcons.wallpaper,
+                    label: '设为壁纸',
+                    busy: settingWallpaper,
+                    busyLabel: wallpaperPercent == null
+                        ? '设置中…'
+                        : '设置中… $wallpaperPercent%',
+                    onPressed: onSetWallpaper,
+                  ),
+                ),
+              ],
             ],
           ),
           const SizedBox(height: 18),
@@ -740,17 +916,26 @@ class _FeedbackButton extends StatelessWidget {
   }
 }
 
-/// 动作按钮（非开关状态）：以图搜图 / 放大查看，和反馈按钮同一套尺寸。
+/// 动作按钮（非开关状态）：以图搜图 / 放大查看 / 设为壁纸，和反馈按钮同一套尺寸。
 class _ActionButton extends StatelessWidget {
   const _ActionButton({
     required this.icon,
     required this.label,
     required this.onPressed,
+    this.busy = false,
+    this.busyLabel = '设置中…',
   });
 
   final IconData icon;
   final String label;
-  final VoidCallback onPressed;
+  final VoidCallback? onPressed;
+
+  /// 正在执行（当前只有壁纸下载用）：图标换成转圈并禁用点击。
+  final bool busy;
+
+  /// busy 时的文案。壁纸会带上百分比：十几 MB 的原图在 NAS 上要几十秒，
+  /// 只有转圈没有数字，用户会以为卡死了。
+  final String busyLabel;
 
   @override
   Widget build(BuildContext context) {
@@ -759,16 +944,26 @@ class _ActionButton extends StatelessWidget {
       borderRadius: BorderRadius.circular(12),
       child: InkWell(
         borderRadius: BorderRadius.circular(12),
-        onTap: onPressed,
+        onTap: busy ? null : onPressed,
         child: Padding(
           padding: const EdgeInsets.symmetric(vertical: 12),
           child: Row(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              Icon(icon, size: 18, color: AppColors.accent),
+              if (busy)
+                const SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: AppColors.accent,
+                  ),
+                )
+              else
+                Icon(icon, size: 18, color: AppColors.accent),
               const SizedBox(width: 8),
               Text(
-                label,
+                busy ? busyLabel : label,
                 style: const TextStyle(
                   color: AppColors.textPrimary,
                   fontSize: 13,
@@ -795,14 +990,7 @@ class _PaletteChip extends StatelessWidget {
         // 复制不带 # 的 hex（如 `F2A08C`），直接能贴进取色器 / CSS。
         final hex = color.hex.replaceFirst('#', '').toUpperCase();
         Clipboard.setData(ClipboardData(text: hex));
-        ScaffoldMessenger.of(context)
-          ..hideCurrentSnackBar()
-          ..showSnackBar(
-            SnackBar(
-              content: Text('已复制 $hex'),
-              duration: const Duration(milliseconds: 1200),
-            ),
-          );
+        showCapsuleToast(context, '已复制 $hex');
       },
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),

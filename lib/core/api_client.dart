@@ -119,16 +119,32 @@ ApiException toApiException(Object error) {
 }
 
 /// 出图接口的一页结果（列表类接口只回 ids，见后端需求文档 10.1-2）。
+///
+/// 列表类分页响应（`pagedListResponse`）附带 `page` / `page_size` /
+/// `total_pages`；搜索类接口（`pageResultResponse`）没有这三个字段，
+/// 解析成 0。
 class SuggestionPage {
   const SuggestionPage({
     required this.ids,
     required this.cursor,
     required this.total,
+    this.page = 0,
+    this.pageSize = 0,
+    this.totalPages = 0,
   });
 
   final List<int> ids;
   final String? cursor;
   final int total;
+
+  /// 当前页码（从 1 起）；接口未提供时为 0。
+  final int page;
+
+  /// 生效的每页条数（已按上限钳制）；接口未提供时为 0。
+  final int pageSize;
+
+  /// 总页数；`total` 未知（0）时后端也回 0。
+  final int totalPages;
 
   factory SuggestionPage.fromJson(Map<String, dynamic> json) => SuggestionPage(
     ids: ((json['ids'] as List?) ?? const [])
@@ -136,6 +152,9 @@ class SuggestionPage {
         .toList(),
     cursor: json['cursor'] as String?,
     total: (json['total'] as num?)?.toInt() ?? 0,
+    page: (json['page'] as num?)?.toInt() ?? 0,
+    pageSize: (json['page_size'] as num?)?.toInt() ?? 0,
+    totalPages: (json['total_pages'] as num?)?.toInt() ?? 0,
   );
 }
 
@@ -625,11 +644,17 @@ class ApiClient {
   ///
   /// 判定同时要求两目录的双射配对数 ≥ [minShared]，且两侧覆盖率的**最小值**
   /// ≥ [minCoverage]（取最小值是为了排除「包含关系」）。
+  /// [includeContainment] 开启后，v1.74.6 起会把「一侧被另一侧包含」的目录
+  /// 也作为一组返回（kind=containment）。
   Future<MergeFolderPage> duplicateFolders({
     int threshold = 2,
     int minShared = 3,
     double minCoverage = 0.6,
+    bool includeContainment = false,
+    int containMinShared = 1,
+    double containMinCoverage = 0.98,
     int limit = 20,
+    int? page,
     int offset = 0,
   }) async {
     final data = await getData(
@@ -638,7 +663,11 @@ class ApiClient {
         'threshold': threshold,
         'min_shared': minShared,
         'min_coverage': minCoverage,
+        'include_containment': includeContainment,
+        'contain_min_shared': containMinShared,
+        'contain_min_coverage': containMinCoverage,
         'limit': limit,
+        'page': ?page,
         'offset': offset,
       },
     );
@@ -648,12 +677,15 @@ class ApiClient {
   /// L2 合并预览：**只读**——不写文件、不改库。
   ///
   /// [outputName] 必填（缺失时后端 400 并回传候选名）；[primary] 缺省自动取
-  /// 图最多的目录；[threshold] 缺省 2（钳制 0–12）。
+  /// 图最多的目录；[threshold] 缺省 2（钳制 0–8）。
+  /// [keep] 是保留项覆盖（v1.74.8）：**只传有改动的组**；保留项参与
+  /// plan_hash 计算，改完必须重新预览。
   Future<MergePlan> mergePlan({
     required List<String> dirs,
     required String outputName,
     int? primary,
     int? threshold,
+    List<MergeKeepDecision>? keep,
   }) async {
     final data = await postData(
       '/api/images/merge/plan',
@@ -662,6 +694,8 @@ class ApiClient {
         'output_name': outputName,
         'primary': ?primary,
         'threshold': ?threshold,
+        if (keep != null && keep.isNotEmpty)
+          'keep': [for (final k in keep) k.toJson()],
       },
       overrideTimeout: const Duration(seconds: 60),
     );
@@ -671,12 +705,14 @@ class ApiClient {
   ///
   /// 带 [planHash] 时，服务端会重算计划并比对，不一致返回 409
   /// （图库在两次请求之间被扫描过）——避免执行用户没看过的配对。
+  /// [keep] 与预览时的覆盖一致（v1.74.8），保证执行的就是看过的那份计划。
   Future<MergeJob> createMergeJob({
     required List<String> dirs,
     required String outputName,
     String? planHash,
     int? primary,
     int? threshold,
+    List<MergeKeepDecision>? keep,
   }) async {
     final data = await postData(
       '/api/images/merge/jobs',
@@ -686,6 +722,8 @@ class ApiClient {
         if (planHash != null && planHash.isNotEmpty) 'plan_hash': planHash,
         'primary': ?primary,
         'threshold': ?threshold,
+        if (keep != null && keep.isNotEmpty)
+          'keep': [for (final k in keep) k.toJson()],
       },
       overrideTimeout: const Duration(seconds: 60),
     );

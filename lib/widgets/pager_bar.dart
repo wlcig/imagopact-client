@@ -10,8 +10,9 @@ import '../core/theme.dart';
 /// 最想知道的是「还有多远」，而不是已经看了几页。
 ///
 /// 给了 [onJump] 时胶囊可点，弹出数字输入框直达目标页；[onJump] 为 null
-/// 则退化成纯展示。后端正在补统一的「按页请求」参数，客户端此前用游标
-/// 拼接做的跳页已撤下，等接口就绪后在这里接线即可。
+/// 则退化成纯展示。后端 v1.73.3 / v1.74.2 起支持 `page` 页码跳页，
+/// 图片列表 / 图集成员 / 标签图片等已接线；搜索等仍只有游标入口的
+/// 页面继续传 null。
 class PagerBar extends StatelessWidget {
   const PagerBar({
     super.key,

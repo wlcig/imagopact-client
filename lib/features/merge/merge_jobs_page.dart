@@ -9,6 +9,7 @@ import '../../core/layout.dart';
 import '../../core/providers.dart';
 import '../../core/theme.dart';
 import '../../models/merge.dart';
+import '../../widgets/capsule_toast.dart';
 import '../../widgets/pager_bar.dart';
 
 /// 合并任务列表与进度。
@@ -99,20 +100,18 @@ class _MergeJobsPageState extends ConsumerState<MergeJobsPage> {
     try {
       await ref.read(apiClientProvider).cancelMergeJob(job.id);
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('已请求取消，正在收尾…')),
+      showCapsuleToast(
+        context,
+        '已请求取消，正在收尾…',
+        severity: CapsuleSeverity.info,
       );
       await _load(quiet: true);
     } on ApiException catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(e.display)),
-      );
+      showCapsuleToast(context, e.display, error: true);
     } on Object catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(toApiException(e).display)),
-      );
+      showCapsuleToast(context, toApiException(e).display, error: true);
     }
   }
 
@@ -120,20 +119,14 @@ class _MergeJobsPageState extends ConsumerState<MergeJobsPage> {
     try {
       await ref.read(apiClientProvider).deleteMergeJob(job.id);
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('已删除任务记录（产物目录保留）')),
-      );
+      showCapsuleToast(context, '已删除任务记录（产物目录保留）');
       await _load();
     } on ApiException catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(e.display)),
-      );
+      showCapsuleToast(context, e.display, error: true);
     } on Object catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(toApiException(e).display)),
-      );
+      showCapsuleToast(context, toApiException(e).display, error: true);
     }
   }
 
@@ -326,7 +319,8 @@ class _JobCard extends StatelessWidget {
           Text(
             '已复制 ${job.copiedFiles} / ${job.totalFiles} 张 · '
             '${_formatBytes(job.copiedBytes)}'
-            '${job.failedFiles > 0 ? ' · 失败 ${job.failedFiles} 张' : ''}',
+            '${job.failedFiles > 0 ? ' · 失败 ${job.failedFiles} 张' : ''}'
+            '${job.carriedMetaFiles > 0 ? ' · 携带元数据 ${job.carriedMetaFiles} 条' : ''}',
             style: const TextStyle(fontSize: 11.5, color: AppColors.textSecondary),
           ),
           if (job.outputDir.isNotEmpty) ...[

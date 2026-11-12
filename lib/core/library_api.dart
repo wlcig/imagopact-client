@@ -25,15 +25,21 @@ class LibraryApi {
 
   /// 标签名（含中文）走 query 参数编码，不拼进 path。
   ///
-  /// 返回整页（含 total），供标签图片浏览做上一页 / 下一页。
+  /// 返回整页（含 `page` / `page_size` / `total_pages`），供标签图片浏览做
+  /// 上一页 / 下一页 / 页码跳页。
   Future<TagImagePage> tagImages(
     String tag, {
     int limit = 60,
-    int offset = 0,
+    int? page,
+    String? cursor,
   }) async {
     final data = await client.getData(
       '/api/tags/${Uri.encodeComponent(tag)}/images',
-      query: {'limit': limit, 'offset': offset},
+      query: {
+        'limit': limit,
+        'page': ?page,
+        'cursor': ?cursor,
+      },
     );
     return TagImagePage.fromJson((data as Map).cast<String, dynamic>());
   }
@@ -143,15 +149,19 @@ class LibraryApi {
   Future<void> recomputeCollection(int id) =>
       client.postData('/api/collections/$id/recompute');
 
-  /// 成员 id 列表（加入顺序，分页）。
+  /// 成员 id 列表（后端按加入顺序返回，分页）。
+  ///
+  /// [page] 页码跳页（与 [cursor] 互斥），响应附带
+  /// `page` / `page_size` / `total_pages`。
   Future<CollectionPage> collectionImages(
     int id, {
     int limit = 200,
     String? cursor,
+    int? page,
   }) async {
     final data = await client.getData(
       '/api/collections/$id/images',
-      query: {'limit': limit, 'cursor': ?cursor},
+      query: {'limit': limit, 'cursor': ?cursor, 'page': ?page},
     );
     final map = (data as Map).cast<String, dynamic>();
     return CollectionPage(
@@ -161,6 +171,9 @@ class LibraryApi {
       cursor: map['cursor'] as String?,
       total: (map['total'] as num?)?.toInt() ?? 0,
       manifestVersion: (map['manifest_version'] as num?)?.toInt() ?? 0,
+      page: (map['page'] as num?)?.toInt() ?? 0,
+      pageSize: (map['page_size'] as num?)?.toInt() ?? 0,
+      totalPages: (map['total_pages'] as num?)?.toInt() ?? 0,
     );
   }
 
@@ -186,12 +199,35 @@ class LibraryApi {
       client.deleteData('/api/collections/$id/images/$imageId');
 
   /// 智能图集被移除的成员（可撤销）。
+  ///
+  /// v1.74.2 起该接口分页（默认每页 50），`total` 是全量条数——
+  /// 只取一页会把「排除项」静默截断，这里必须翻完整个游标。
   Future<List<int>> collectionExclusions(int id) async {
-    final data = await client.getData('/api/collections/$id/exclusions');
-    final map = (data as Map).cast<String, dynamic>();
-    return [
-      for (final e in (map['ids'] as List?) ?? const []) (e as num).toInt(),
-    ];
+    final ids = <int>[];
+    final seen = <String>{};
+    String? cursor;
+    var pages = 0;
+    do {
+      if (pages++ >= 500) {
+        throw ApiException(
+          'pagination_loop',
+          '排除项过多，已加载前 500 页（${ids.length} 项）',
+        );
+      }
+      final data = await client.getData(
+        '/api/collections/$id/exclusions',
+        query: {'limit': 200, 'cursor': ?cursor},
+      );
+      final map = (data as Map).cast<String, dynamic>();
+      ids.addAll([
+        for (final e in (map['ids'] as List?) ?? const []) (e as num).toInt(),
+      ]);
+      final next = map['cursor'] as String?;
+      // 游标不前进（或重复）说明分页实现有问题，停下别死循环。
+      if (next == null || next.isEmpty || !seen.add(next)) break;
+      cursor = next;
+    } while (true);
+    return ids;
   }
 
   Future<void> undoCollectionExclusion(int id, int imageId) =>
@@ -213,8 +249,9 @@ class LibraryApi {
 
   /// 新增标签候选 —— 也就是「新建标签」。
   ///
-  /// 后端新增后按当前打标参数把候选**增量绑定**到全库合格图片
-  /// （v1.64 起毫秒到秒级，不再默认排全量重打），回执里 `tag_job` 说明去向。
+  /// 后端新增后把候选**绑定**到全库合格图片（v1.64 起毫秒到秒级），
+  /// 回执里 `tag_job` 说明去向。v1.74.1 起 [promptTemplate] / [minScore]
+  /// 不传时取**当时的全局值**写入本行作为快照，此后改全局默认不再影响这个候选。
   ///
   /// [embeddingText] 是参与 `{label}` 渲染的编码文本（v1.66）：
   /// 不传 / 空 = 就用 [tag] 本身。
@@ -222,6 +259,7 @@ class LibraryApi {
     String tag, {
     String promptTemplate = '',
     String embeddingText = '',
+    double? minScore,
   }) async {
     final data = await client.postData(
       '/api/settings/tag-vocabulary',
@@ -229,6 +267,7 @@ class LibraryApi {
         'tag': tag,
         'prompt_template': promptTemplate,
         'embedding_text': embeddingText,
+        'min_score': ?minScore,
       },
     );
     final map = data is Map
@@ -239,23 +278,64 @@ class LibraryApi {
 
   /// 修改候选。[embeddingText] 传空串是**清除别名、回退展示名**（不是「不改」），
   /// 所以这里用可空参数区分「不传」与「传空」。
-  Future<void> updateVocabulary(
+  ///
+  /// v1.74.1：显式改 [embeddingText] / [promptTemplate] / [minScore] 且生效值
+  /// 真的变了时，后端只重算这一个标签（响应 `tag_job=rebind`），返回值是
+  /// `tag_job` 字段——空串表示本次没有触发重算（只改了展示名 / 开关等）。
+  ///
+  /// v1.74.11：[inheritMinScore] / [inheritPromptTemplate] 传 true = 行级值
+  /// 置 NULL、恢复继承全局默认（与 [minScore] / [promptTemplate] 互斥）。
+  Future<String> updateVocabulary(
     int id, {
     String? tag,
     bool? enabled,
     String? promptTemplate,
     String? embeddingText,
+    double? minScore,
     int? sortOrder,
-  }) => client.patchData(
-    '/api/settings/tag-vocabulary/$id',
-    body: {
-      'tag': ?tag,
-      'enabled': ?enabled,
-      'prompt_template': ?promptTemplate,
-      'embedding_text': ?embeddingText,
-      'sort_order': ?sortOrder,
-    },
-  );
+    bool? inheritMinScore,
+    bool? inheritPromptTemplate,
+  }) async {
+    final data = await client.patchData(
+      '/api/settings/tag-vocabulary/$id',
+      body: {
+        'tag': ?tag,
+        'enabled': ?enabled,
+        'prompt_template': ?promptTemplate,
+        'embedding_text': ?embeddingText,
+        'min_score': ?minScore,
+        'sort_order': ?sortOrder,
+        'inherit_min_score': ?inheritMinScore,
+        'inherit_prompt_template': ?inheritPromptTemplate,
+      },
+    );
+    return data is Map ? '${data['tag_job'] ?? ''}' : '';
+  }
+
+  /// 单标签重绑进度（v1.74.14）：`running` 是正在跑的（集合 SQL 无百分比，
+  /// 只有已进行时长），`last` 是每个标签最近一次结局。纯内存态，重启清空。
+  Future<TagRebindStatus> tagRebindStatus() async {
+    final data = await client.getData('/api/settings/tag-rebind/status');
+    return TagRebindStatus.fromJson((data as Map).cast<String, dynamic>());
+  }
+
+  /// 阈值试算（v1.74.14，只读）：按 [minScore]（或 [inheritMinScore] 按全局
+  /// 默认）返回预计绑定数、与当前的差值、分数直方图与分位阈值。全表扫一次，
+  /// 数秒级，不要在拖动过程中高频调用。
+  Future<TagThresholdPreview> thresholdPreview(
+    int id, {
+    double? minScore,
+    bool? inheritMinScore,
+  }) async {
+    final data = await client.postData(
+      '/api/settings/tag-vocabulary/$id/threshold-preview',
+      body: {
+        'min_score': ?minScore,
+        'inherit_min_score': ?inheritMinScore,
+      },
+    );
+    return TagThresholdPreview.fromJson((data as Map).cast<String, dynamic>());
+  }
 
   Future<void> deleteVocabulary(int id) =>
       client.deleteData('/api/settings/tag-vocabulary/$id');
@@ -312,10 +392,18 @@ class CollectionPage {
     this.cursor,
     this.total = 0,
     this.manifestVersion = 0,
+    this.page = 0,
+    this.pageSize = 0,
+    this.totalPages = 0,
   });
 
   final List<int> ids;
   final String? cursor;
   final int total;
   final int manifestVersion;
+
+  /// 当前页码（从 1 起）与分页尺寸 / 总页数。
+  final int page;
+  final int pageSize;
+  final int totalPages;
 }

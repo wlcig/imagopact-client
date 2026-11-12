@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
+import '../../../widgets/capsule_toast.dart';
 import '../../../core/image_cache.dart';
 import '../../../core/media_disk_cache.dart';
 import '../../../core/media_failure_cache.dart';
@@ -400,6 +401,7 @@ class _BrowseCachePageState extends ConsumerState<BrowseCachePage> {
       before.bytes == 0
           ? '内存缓存本来就是空的'
           : '已清空内存缓存，释放 ${formatCacheBytes(before.bytes)}',
+      severity: before.bytes == 0 ? CapsuleSeverity.info : null,
     );
   }
 
@@ -418,13 +420,12 @@ class _BrowseCachePageState extends ConsumerState<BrowseCachePage> {
       before.bytes == 0
           ? '磁盘缓存本来就是空的'
           : '已清空磁盘缓存，释放 ${formatCacheBytes(before.bytes)}',
+      severity: before.bytes == 0 ? CapsuleSeverity.info : null,
     );
     await done;
   }
 
-  void _snack(String text) {
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(content: Text(text)));
+  void _snack(String text, {CapsuleSeverity? severity}) {
+    showCapsuleToast(context, text, severity: severity);
   }
 }

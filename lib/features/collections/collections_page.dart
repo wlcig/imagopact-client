@@ -11,6 +11,7 @@ import '../../core/theme.dart';
 import '../../core/thumb_size.dart';
 import '../../models/collection.dart';
 import '../../models/filter_condition.dart';
+import '../../widgets/capsule_toast.dart';
 import '../../widgets/id_thumb.dart';
 import '../common/text_prompt_dialog.dart';
 import 'collection_detail_page.dart';
@@ -159,10 +160,8 @@ class _CollectionsPageState extends ConsumerState<CollectionsPage> {
 
   // ---------------- 操作 ----------------
 
-  void _snack(String message) {
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(content: Text(message)));
+  void _snack(String message, {bool error = false}) {
+    showCapsuleToast(context, message, error: error);
   }
 
   String _errorText(ApiException e) => e.isNetworkIssue ? '服务未连接' : e.message;
@@ -192,7 +191,7 @@ class _CollectionsPageState extends ConsumerState<CollectionsPage> {
       await _load();
     } on ApiException catch (e) {
       if (!mounted) return;
-      _snack(_errorText(e));
+      _snack(_errorText(e), error: true);
     }
   }
 
@@ -270,7 +269,7 @@ class _CollectionsPageState extends ConsumerState<CollectionsPage> {
       await _load();
     } on ApiException catch (e) {
       if (!mounted) return;
-      _snack(_errorText(e));
+      _snack(_errorText(e), error: true);
     }
   }
 
@@ -291,7 +290,7 @@ class _CollectionsPageState extends ConsumerState<CollectionsPage> {
       await _load();
     } on ApiException catch (e) {
       if (!mounted) return;
-      _snack(_errorText(e));
+      _snack(_errorText(e), error: true);
     }
   }
 
@@ -1268,9 +1267,7 @@ class _NewCollectionDialogState extends State<_NewCollectionDialog> {
   void _submit() {
     final name = _name.text.trim();
     if (name.isEmpty) {
-      ScaffoldMessenger.of(context)
-        ..hideCurrentSnackBar()
-        ..showSnackBar(const SnackBar(content: Text('请先填写名称')));
+      showCapsuleToast(context, '请先填写名称', error: true);
       return;
     }
     FilterCondition? filter;

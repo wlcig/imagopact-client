@@ -16,6 +16,7 @@ import 'package:imagopact/widgets/grid_thumb.dart';
 import 'package:imagopact/widgets/signed_media_image.dart';
 
 /// 搜索页：**同一个输入框** + 四张方式卡（语义 / 混合 / 路径 / 图搜图）。
+/// 路径搜索按页码分页（v1.74.3），其余方式按游标栈翻页。
 /// 卡片只负责选中（默认语义），点「搜索」才发请求；
 /// 结果按页加载（游标栈，上一页 / 下一页），不是滚动自动加载。
 void main() {
@@ -35,10 +36,12 @@ void main() {
       httpClient: MockClient((request) async {
         calls.add(request);
         final path = request.url.path;
-        final cursor = request.url.queryParameters['cursor'];
         switch (path) {
           case '/api/search/path':
-            if (cursor != null && pageGate != null) await pageGate.future;
+            // v1.74.3：路径搜索按页码翻页（page 参数），不再依赖 cursor。
+            final page =
+                int.tryParse(request.url.queryParameters['page'] ?? '1') ?? 1;
+            if (page > 1 && pageGate != null) await pageGate.future;
             final mode = request.url.queryParameters['mode'] ?? 'images';
             // v1.68：mode=folders 回目录层级 + 张数 + 封面 id；mode=images 仍是 ids。
             if (mode == 'folders') {
@@ -48,12 +51,15 @@ void main() {
                     'folders': const <Object?>[],
                     'cursor': null,
                     'total': 0,
+                    'page': page,
+                    'page_size': 50,
+                    'total_pages': 1,
                   },
                 });
               }
               return _json({
                 'data': {
-                  'folders': cursor == null
+                  'folders': page == 1
                       ? [
                           {
                             'path': '/photos/夏夏子/大山',
@@ -73,8 +79,11 @@ void main() {
                             'cover_image_id': 502,
                           },
                         ],
-                  'cursor': cursor == null ? 'f1' : null,
+                  'cursor': page == 1 ? 'f1' : null,
                   'total': 3,
+                  'page': page,
+                  'page_size': 50,
+                  'total_pages': 2,
                 },
               });
             }
@@ -82,9 +91,12 @@ void main() {
               'data': {
                 'ids': pathEmpty
                     ? const <int>[]
-                    : (cursor == null ? [11, 12] : [13]),
-                'cursor': pathEmpty ? null : (cursor == null ? 'p1' : null),
+                    : (page == 1 ? [11, 12] : [13]),
+                'cursor': pathEmpty ? null : (page == 1 ? 'p1' : null),
                 'total': pathEmpty ? 0 : 3,
+                'page': page,
+                'page_size': 48,
+                'total_pages': pathEmpty ? 1 : 2,
               },
             });
           case '/api/search/semantic':
@@ -502,7 +514,7 @@ void main() {
     expect(find.textContaining('#11'), findsNothing);
   });
 
-  testWidgets('分页：下一页带 cursor，上一页回到第一页', (tester) async {
+  testWidgets('分页：下一页按页码翻，上一页回到第一页', (tester) async {
     await pump(tester, client());
 
     await search(tester, 'IMG_2043', '路径');
@@ -510,14 +522,15 @@ void main() {
     expect(find.textContaining('第 1 页'), findsOneWidget);
     expect(find.textContaining('#11'), findsOneWidget);
 
-    // 下一页
+    // 下一页：page=2，不带 cursor。
     await tester.tap(find.text('下一页'));
     await tester.pumpAndSettle();
 
     final second = calls.lastWhere(
       (request) => request.url.path == '/api/search/path',
     );
-    expect(second.url.queryParameters['cursor'], 'p1');
+    expect(second.url.queryParameters['page'], '2');
+    expect(second.url.queryParameters.containsKey('cursor'), isFalse);
     expect(find.textContaining('#13'), findsOneWidget);
     expect(find.textContaining('#11'), findsNothing);
     expect(find.textContaining('第 2 页'), findsOneWidget);
@@ -533,12 +546,34 @@ void main() {
       before,
     );
 
-    // 上一页（游标栈回退）
+    // 上一页：页码回 1。
     await tester.tap(find.text('上一页'));
     await tester.pumpAndSettle();
 
     expect(find.textContaining('#11'), findsOneWidget);
     expect(find.textContaining('第 1 页'), findsOneWidget);
+  });
+
+  testWidgets('页码胶囊跳页：page 参数直达目标页', (tester) async {
+    await pump(tester, client());
+
+    await search(tester, 'IMG_2043', '路径');
+    expect(find.textContaining('第 1 页 / 共 2 页'), findsOneWidget);
+
+    await tester.tap(find.textContaining('第 1 页 / 共 2 页'));
+    await tester.pumpAndSettle();
+    expect(find.text('跳转到指定页'), findsOneWidget);
+
+    await tester.enterText(find.byType(TextField), '2');
+    await tester.tap(find.text('跳转'));
+    await tester.pumpAndSettle();
+
+    final jumped = calls.lastWhere(
+      (request) => request.url.path == '/api/search/path',
+    );
+    expect(jumped.url.queryParameters['page'], '2');
+    expect(find.textContaining('#13'), findsOneWidget);
+    expect(find.textContaining('第 2 页'), findsOneWidget);
   });
 
   testWidgets('搜索出结果后自动滚到结果区（手机首屏放不下时）', (tester) async {
@@ -688,7 +723,7 @@ void main() {
     expect(find.textContaining('#13'), findsNothing);
     expect(find.textContaining('第 1 页'), findsOneWidget);
 
-    // 再点下一页：游标栈没被提前蚕食，仍然能正常翻。
+    // 再点下一页：页码没有被提前蚕食，仍然能正常翻。
     // 先等取消提示的 SnackBar 退场，否则它盖住底部分页条点不到。
     await tester.pump(const Duration(seconds: 5));
     await tester.pumpAndSettle();

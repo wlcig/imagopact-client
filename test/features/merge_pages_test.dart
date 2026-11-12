@@ -96,9 +96,13 @@ void main() {
     },
     'clusters': [
       {
+        'index': 0,
         'winner': 1,
         'max_distance': 1,
         'exact': false,
+        'keep_id': 9021,
+        'keep_all': false,
+        'user_keep': false,
         'items': [
           {
             'id': 12,
@@ -110,6 +114,7 @@ void main() {
             'width': 4000,
             'height': 3000,
             'distance': 1,
+            'keep': false,
           },
           {
             'id': 9021,
@@ -121,6 +126,7 @@ void main() {
             'width': 4000,
             'height': 3000,
             'distance': 0,
+            'keep': true,
           },
         ],
       },
@@ -248,14 +254,17 @@ void main() {
     expect(find.textContaining('598 张'), findsWidgets);
     expect(find.textContaining('/merge/2024'), findsWidgets);
 
-    // 簇预览在统计卡下面（列表懒构建），滚到它再断言。
+    // 簇预览分页展示（不截断前 20），滚到它再断言。
     await tester.scrollUntilVisible(
-      find.textContaining('a.jpg'),
+      find.textContaining('簇预览'),
       240,
       scrollable: find.byType(Scrollable).first,
     );
-    expect(find.textContaining('a.jpg'), findsOneWidget);
-    expect(find.textContaining('Pic/12.jpg'), findsOneWidget);
+    // mock 只带 1 个簇：单页展示（真实响应是全量簇列表，按 12 个/页分页）。
+    expect(find.textContaining('簇预览（第 1 / 1 页 · 共 1 个）'), findsOneWidget);
+    expect(find.text('相似 1'), findsOneWidget);
+    expect(find.textContaining('2 份 · #0'), findsOneWidget);
+    expect(find.text('整组保留'), findsOneWidget);
 
     await tester.tap(find.widgetWithText(FilledButton, '开始合并'));
     await tester.pumpAndSettle();

@@ -7,6 +7,7 @@ import 'package:flutter/painting.dart';
 
 import '../core/api_client.dart';
 import '../core/media_disk_cache.dart';
+import '../core/media_downloads.dart';
 import '../core/media_failure_cache.dart';
 import '../core/media_url.dart';
 
@@ -86,7 +87,7 @@ class SignedMediaImage extends ImageProvider<SignedMediaImage> {
   }) async {
     // 磁盘缓存 / 失败冷却共用的键：与 baseUrl 绑定，换实例不会串。
     final disk = MediaDiskCache.instance;
-    final diskKey = '${client.baseUrl}|${key.ref.cacheKey}';
+    final diskKey = MediaDiskCache.keyFor(client.baseUrl, key.ref.cacheKey);
     final isOriginal = key.ref.cacheKey.startsWith('file:');
     try {
       // 磁盘缓存在网络之前：键带上服务地址，换实例不会拿到上一台的画面；
@@ -108,36 +109,61 @@ class SignedMediaImage extends ImageProvider<SignedMediaImage> {
         throw const _SuppressedFailure();
       }
 
-      var current = key.ref;
-      var response = await client.openMedia(current.uri, headers: current.headers);
-      if (response.statusCode == HttpStatus.unauthorized && key.onExpired != null) {
-        // 签名过期：换 URL 重试一次。失败（拿不到新 URL）才把 401 抛出去，
-        // 由 errorBuilder 走页面级刷新。
-        await response.drain();
-        final fresh = await key.onExpired!();
-        if (fresh != null) {
-          current = fresh;
-          response = await client.openMedia(current.uri, headers: current.headers);
-        } else {
-          // 拿不到新 URL：这个响应已经 drain 过（单订阅流不能听两次），
-          // 直接抛 401，别再走下面那段通用 drain。
-          throw NetworkImageLoadException(
-            statusCode: response.statusCode,
-            uri: current.uri,
+      // 网络段交给 MediaDownloads：详情页「设为壁纸」取的是同一份
+      // `file:<id>`，如果那边同时在下载，这里直接 await 同一个 Future，
+      // 不再各发一个请求把带宽对半分。
+      final bytes = await MediaDownloads.fetch(
+        diskKey,
+        (report) async {
+          var current = key.ref;
+          var response = await client.openMedia(
+            current.uri,
+            headers: current.headers,
           );
-        }
-      }
-      if (response.statusCode != HttpStatus.ok) {
-        // 与 NetworkImage 一致：先 drain 再抛，连接才能被复用。
-        await response.drain();
-        throw NetworkImageLoadException(
-          statusCode: response.statusCode,
-          uri: current.uri,
-        );
-      }
-      final bytes = await consolidateHttpClientResponseBytes(
-        response,
-        onBytesReceived: (int cumulative, int? total) {
+          if (response.statusCode == HttpStatus.unauthorized &&
+              key.onExpired != null) {
+            // 签名过期：换 URL 重试一次。失败（拿不到新 URL）才把 401 抛出去，
+            // 由 errorBuilder 走页面级刷新。
+            await response.drain();
+            final fresh = await key.onExpired!();
+            if (fresh != null) {
+              current = fresh;
+              response = await client.openMedia(
+                current.uri,
+                headers: current.headers,
+              );
+            } else {
+              // 拿不到新 URL：这个响应已经 drain 过（单订阅流不能听两次），
+              // 直接抛 401，别再走下面那段通用 drain。
+              throw NetworkImageLoadException(
+                statusCode: response.statusCode,
+                uri: current.uri,
+              );
+            }
+          }
+          if (response.statusCode != HttpStatus.ok) {
+            // 与 NetworkImage 一致：先 drain 再抛，连接才能被复用。
+            await response.drain();
+            throw NetworkImageLoadException(
+              statusCode: response.statusCode,
+              uri: current.uri,
+            );
+          }
+          final bytes = await consolidateHttpClientResponseBytes(
+            response,
+            onBytesReceived: report,
+          );
+          if (bytes.isEmpty) {
+            throw Exception('媒体响应为空: ${current.uri}');
+          }
+          return bytes;
+        },
+        // 进度只喂给**自己的** chunkEvents，不动别人的 stream：多个订阅
+        // 者（主图、壁纸）各自独立消费同一份进度。
+        onProgress: (cumulative, total) {
+          // 下载可能比这次 load 活得久（复用的是别人的请求），
+          // 流关了就别再往里塞，否则会抛 StateError。
+          if (chunkEvents.isClosed) return;
           chunkEvents.add(
             ImageChunkEvent(
               cumulativeBytesLoaded: cumulative,
@@ -146,9 +172,6 @@ class SignedMediaImage extends ImageProvider<SignedMediaImage> {
           );
         },
       );
-      if (bytes.isEmpty) {
-        throw Exception('媒体响应为空: ${current.uri}');
-      }
       // 落盘不阻塞出图：存的是服务端原始编码字节，下次冷启动直接命中。
       if (disk != null) {
         unawaited(disk.put(diskKey, bytes, original: isOriginal));

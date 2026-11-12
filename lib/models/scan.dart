@@ -69,10 +69,9 @@ class ScanJobBrief {
     _ => stage,
   };
 
-  /// 兼容两种形态：对象（现行后端）与裸 id（早期版本 / 第三方实现）。
+  /// 解析 `/api/scan/status` 的 `job`（任务摘要对象）；非对象形态返回 null。
   static ScanJobBrief? fromRaw(Object? raw) => switch (raw) {
     null => null,
-    num value => ScanJobBrief(id: value.toInt()),
     Map<Object?, Object?> map => _fromMap(map.cast<String, dynamic>()),
     _ => null,
   };

@@ -15,6 +15,7 @@ import '../../core/providers.dart';
 import '../../core/theme.dart';
 import '../../core/thumb_size.dart';
 import '../../models/image_brief.dart';
+import '../../widgets/capsule_toast.dart';
 import '../../widgets/id_thumb.dart';
 import '../../widgets/drag_through.dart';
 import '../../widgets/grid_thumb.dart';
@@ -49,7 +50,8 @@ enum SearchMode {
 ///
 /// 版面自上而下：搜索卡片 → 四张方式卡 → （图搜图时）基准图卡片 → 结果。
 /// 整页是一个滚动视图，搜索区会随结果一起滚走；分页条固定在底部。
-/// 结果按「页」加载（游标栈实现上一页 / 下一页），不做无限滚动。
+/// 结果按「页」加载：路径搜索按页码翻 / 跳（v1.74.3），其余方式走游标栈，
+/// 不做无限滚动。
 ///
 /// 交互：方式卡片只负责**选中**（默认选中语义），真正发请求的是搜索按钮，
 /// 这样切换方式不会立刻清空上一次的结果，也能先选图搜图再挑基准图。
@@ -97,6 +99,7 @@ class _SearchPageState extends ConsumerState<SearchPage> {
   String _resultQuery = '';
 
   /// 每页起始游标栈：栈顶 = 当前页的起始游标（首页为 null）。
+  /// 仅游标型搜索（语义 / 混合 / 图搜图）使用；路径搜索走页码（v1.74.3）。
   final List<String?> _cursors = [null];
   int _pageIndex = 0;
   String? _nextCursor;
@@ -104,6 +107,13 @@ class _SearchPageState extends ConsumerState<SearchPage> {
 
   /// 本轮搜索的总数（后端 total，翻页时不重置；接口没给就显示 0 当无）。
   int _resultTotal = 0;
+
+  /// 后端下发的总页数（路径搜索 v1.74.3 起附带；其余方式为 0）。
+  int _resultTotalPages = 0;
+
+  /// 路径搜索翻页 / 跳页的目标页（0 计）。请求成功才落 [_pageIndex]，
+  /// 失败或取消时页码与内容保持一致——与游标栈「成功才动」同口径。
+  int? _pendingPathPage;
 
   /// 路径搜索的「按文件夹」视图：走后端 `mode=folders`（逐词 AND、服务端聚合），
   /// 结果只有目录路径 + 张数 + 封面 id，用于下载前判断这个图集是否已经下过。
@@ -175,7 +185,7 @@ class _SearchPageState extends ConsumerState<SearchPage> {
         if (_imageId == null && _imageBytes == null) return;
       }
     } else if (_query.text.trim().isEmpty) {
-      _snack('先输入要搜索的内容');
+      _snack('先输入要搜索的内容', severity: CapsuleSeverity.info);
       return;
     }
     if (!mounted) return;
@@ -188,7 +198,8 @@ class _SearchPageState extends ConsumerState<SearchPage> {
     if (_loading || _mode == mode) return;
     setState(() => _mode = mode);
     if (mode == SearchMode.image && _imageId == null && _imageBytes == null) {
-      _snack('图搜图需要一个基准图：输入库内 id，或点「选择图片」');
+      _snack('图搜图需要一个基准图：输入库内 id，或点「选择图片」',
+          severity: CapsuleSeverity.info);
     }
   }
 
@@ -213,6 +224,8 @@ class _SearchPageState extends ConsumerState<SearchPage> {
       _items = const [];
       _folders = const [];
       _resultTotal = 0;
+      _resultTotalPages = 0;
+      _pendingPathPage = null;
       // 把这次实际用的关键词快照下来：结果头的「关键词」必须是搜过的那一个，
       // 否则用户改了输入框却没重新搜，标题会显示成没搜过的词。
       _resultQuery = _query.text.trim();
@@ -267,18 +280,37 @@ class _SearchPageState extends ConsumerState<SearchPage> {
     setState(() {
       _loading = false;
       _error = null;
+      // 挂起的翻页 / 跳页目标一并作废：页码停留在已展示的这一页。
+      _pendingPathPage = null;
       if (noResultYet) {
         _canceled = true;
         _nextCursor = null;
         _resultTotal = 0;
       }
     });
-    _snack(noResultYet ? '已取消这次搜索' : '已取消，仍显示上一次的结果');
+    _snack(
+      noResultYet ? '已取消这次搜索' : '已取消，仍显示上一次的结果',
+      severity: CapsuleSeverity.info,
+    );
   }
+
+  /// 路径搜索（v1.74.3 起带页码）是否有下一页。
+  bool get _pathHasNext =>
+      _resultTotalPages > 0
+          ? _pageIndex + 1 < _resultTotalPages
+          : _nextCursor != null;
 
   Future<void> _turnPage(bool forward) async {
     if (_loading) return;
-    if (forward) {
+    // 路径搜索按页码翻：不依赖游标栈，页码直达与顺序翻页同一套口径。
+    if (_mode == SearchMode.path) {
+      final next = _pageIndex + (forward ? 1 : -1);
+      if (next < 0) return;
+      if (forward && !_pathHasNext) return;
+      setState(() => _loading = true);
+      _pendingPathPage = next;
+      await _fetchPathPage();
+    } else if (forward) {
       final next = _nextCursor;
       if (next == null) return;
       // 翻页也走 loading：分页按钮禁用，主按钮变「取消」，用户能中止。
@@ -295,6 +327,17 @@ class _SearchPageState extends ConsumerState<SearchPage> {
     if (!_loading) _revealResults();
   }
 
+  /// 页码直达（仅路径搜索）。
+  Future<void> _jumpToPage(int target) async {
+    if (_loading) return;
+    if (target < 1 || target == _pageIndex + 1) return;
+    setState(() => _loading = true);
+    _pendingPathPage = target - 1;
+    await _fetchPathPage();
+    if (!mounted) return;
+    if (!_loading) _revealResults();
+  }
+
   Future<void> _fetch(
     String? cursor, {
     bool pushCursor = false,
@@ -302,15 +345,10 @@ class _SearchPageState extends ConsumerState<SearchPage> {
   }) async {
     final mode = _mode;
     final gen = _generation;
-    // 路径搜索的「按文件夹」走另一个后端模式：只回文件夹路径与命中张数，
-    // 没有图片 id，所以不进「批量取元数据 → 网格」这条流程。
-    if (mode == SearchMode.path && _folderView) {
-      await _fetchFolders(
-        cursor,
-        gen: gen,
-        pushCursor: pushCursor,
-        popCursor: popCursor,
-      );
+    // 路径搜索：v1.74.3 起按页码取数（images / folders 两种视图同口径），
+    // 不再走游标栈。
+    if (mode == SearchMode.path) {
+      await _fetchPathPage(gen: gen);
       return;
     }
     try {
@@ -339,6 +377,70 @@ class _SearchPageState extends ConsumerState<SearchPage> {
         _folders = const [];
         _nextCursor = null;
         _resultTotal = 0;
+      });
+    }
+  }
+
+  /// 路径搜索的一页（目标页取 `_pendingPathPage`，没挂起就取当前页）：
+  /// 按图片 = `mode=images` 批量换 brief；按文件夹 = `mode=folders` 只回目录。
+  /// 成功才把目标页落进 [_pageIndex]——失败 / 取消时页码与内容保持一致。
+  Future<void> _fetchPathPage({int? gen}) async {
+    final g = gen ?? _generation;
+    final target = _pendingPathPage ?? _pageIndex;
+    final page = target + 1;
+    try {
+      if (_folderView) {
+        final resp = await _api.searchFolders(
+          _query.text.trim(),
+          limit: _folderPageSize,
+          page: page,
+        );
+        if (!mounted || g != _generation) return;
+        setState(() {
+          _pageIndex = target;
+          _pendingPathPage = null;
+          _folders = resp.folders;
+          _items = const [];
+          _nextCursor = resp.cursor;
+          _resultTotal = resp.total;
+          _resultTotalPages = resp.totalPages;
+          _note = null;
+          _loading = false;
+          _canceled = false;
+          _error = null;
+        });
+      } else {
+        final resp = await _api.searchPath(
+          _query.text.trim(),
+          limit: _pageSize,
+          page: page,
+        );
+        final briefs = await _api.batchBriefs(resp.ids);
+        if (!mounted || g != _generation) return;
+        setState(() {
+          _pageIndex = target;
+          _pendingPathPage = null;
+          _items = briefs;
+          _folders = const [];
+          _nextCursor = resp.cursor;
+          _resultTotal = resp.total;
+          _resultTotalPages = resp.totalPages;
+          _note = null;
+          _loading = false;
+          _canceled = false;
+          _error = null;
+        });
+      }
+    } on Object catch (e) {
+      if (!mounted || g != _generation) return;
+      setState(() {
+        _loading = false;
+        _error = toApiException(e);
+        _items = const [];
+        _folders = const [];
+        _nextCursor = null;
+        _resultTotal = 0;
+        _resultTotalPages = 0;
       });
     }
   }
@@ -418,44 +520,6 @@ class _SearchPageState extends ConsumerState<SearchPage> {
     _pageIndex = _cursors.length - 1;
   }
 
-  /// 文件夹模式的一页：目录路径、命中张数与封面 id，不取图片元数据。
-  Future<void> _fetchFolders(
-    String? cursor, {
-    required int gen,
-    bool pushCursor = false,
-    bool popCursor = false,
-  }) async {
-    try {
-      final page = await _api.searchFolders(
-        _query.text.trim(),
-        limit: _folderPageSize,
-        cursor: cursor,
-      );
-      if (!mounted || gen != _generation) return;
-      setState(() {
-        _applyCursorStack(cursor, pushCursor: pushCursor, popCursor: popCursor);
-        _folders = page.folders;
-        _items = const [];
-        _nextCursor = page.cursor;
-        _resultTotal = page.total;
-        _note = null;
-        _loading = false;
-        _canceled = false;
-        _error = null;
-      });
-    } on Object catch (e) {
-      if (!mounted || gen != _generation) return;
-      setState(() {
-        _loading = false;
-        _error = toApiException(e);
-        _folders = const [];
-        _items = const [];
-        _nextCursor = null;
-        _resultTotal = 0;
-      });
-    }
-  }
-
   Future<void> _pick() async {
     setState(() => _picking = true);
     try {
@@ -476,14 +540,12 @@ class _SearchPageState extends ConsumerState<SearchPage> {
     } on Exception catch (e) {
       if (!mounted) return;
       setState(() => _picking = false);
-      _snack('选择图片失败：$e');
+      _snack('选择图片失败：$e', error: true);
     }
   }
 
-  void _snack(String text) {
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(content: Text(text)));
+  void _snack(String text, {bool error = false, CapsuleSeverity? severity}) {
+    showCapsuleToast(context, text, error: error, severity: severity);
   }
 
   /// 空态卡片里的快捷词：填进输入框，然后按**当前选中的方式**搜。
@@ -914,7 +976,7 @@ class _SearchPageState extends ConsumerState<SearchPage> {
               : LucideIcons.alertCircle,
           title: error.isNetworkIssue ? '服务未连接' : '搜索失败（${error.code}）',
           message: error.message,
-          onRetry: () => _fetch(_cursors.last),
+          onRetry: _retryLast,
         ),
       ];
     }
@@ -1133,18 +1195,11 @@ class _SearchPageState extends ConsumerState<SearchPage> {
     child: const Icon(LucideIcons.folder, size: 26, color: AppColors.accent),
   );
 
-  /// 复制到剪贴板并给一条 snackbar。[label] 是提示里的名词（路径 / 目录名）。
+  /// 复制到剪贴板并给一条顶部胶囊提示。[label] 是提示里的名词（路径 / 目录名）。
   Future<void> _copyText(String text, String label) async {
     await Clipboard.setData(ClipboardData(text: text));
     if (!mounted) return;
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(
-        SnackBar(
-          content: Text('已复制$label：$text'),
-          duration: const Duration(seconds: 2),
-        ),
-      );
+    showCapsuleToast(context, '已复制$label：$text');
   }
 
   /// 结果卡片头：用的哪种方式 + 本页张数 + 关键词；
@@ -1376,10 +1431,29 @@ class _SearchPageState extends ConsumerState<SearchPage> {
     );
   }
 
+  /// 失败重试：路径搜索按当前页码重取，其余按游标重取。
+  Future<void> _retryLast() async {
+    if (_loading) return;
+    if (_mode == SearchMode.path) {
+      setState(() => _loading = true);
+      await _fetchPathPage();
+      if (!mounted) return;
+      if (!_loading) _revealResults();
+    } else {
+      await _fetch(_cursors.last);
+    }
+  }
+
   /// 分页条：一张贴底的卡片，上一页 / 页码 / 下一页。
+  ///
+  /// 路径搜索（v1.74.3）按页码分页：页码胶囊可点直达；其余方式只有
+  /// 游标顺序翻页，页码胶囊只作展示。
   Widget _pager() {
+    final pathPaged = _mode == SearchMode.path;
     final size = _resultFolder ? _folderPageSize : _pageSize;
-    final pages = _resultTotal > 0 ? (_resultTotal / size).ceil() : null;
+    final pages = _resultTotalPages > 0
+        ? _resultTotalPages
+        : (_resultTotal > 0 ? (_resultTotal / size).ceil() : null);
     return Padding(
       padding: const EdgeInsets.fromLTRB(20, 6, 20, 12),
       child: _card(
@@ -1395,8 +1469,16 @@ class _SearchPageState extends ConsumerState<SearchPage> {
                 pageSize: size,
                 loading: _loading,
                 dense: true,
-                onPrev: _cursors.length <= 1 ? null : () => _turnPage(false),
-                onNext: _nextCursor == null ? null : () => _turnPage(true),
+                onPrev: pathPaged
+                    ? (_pageIndex > 0 ? () => _turnPage(false) : null)
+                    : (_cursors.length <= 1 ? null : () => _turnPage(false)),
+                onNext: pathPaged
+                    ? (_pathHasNext ? () => _turnPage(true) : null)
+                    : (_nextCursor == null ? null : () => _turnPage(true)),
+                onJump:
+                    pathPaged && pages != null && pages > 1
+                        ? _jumpToPage
+                        : null,
               ),
               const SizedBox(height: 4),
               Text(

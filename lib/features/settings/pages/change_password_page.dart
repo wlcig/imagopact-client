@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
+import '../../../widgets/capsule_toast.dart';
 import '../../../core/api_client.dart';
 import '../../../core/layout.dart';
 import '../../../core/providers.dart';
@@ -95,9 +96,7 @@ class _ChangePasswordPageState extends ConsumerState<ChangePasswordPage> {
       );
       if (!mounted) return;
       ref.read(sessionStateProvider.notifier).restore();
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('密码已修改，请用新密码重新登录')),
-      );
+      showCapsuleToast(context, '密码已修改，请用新密码重新登录');
     } on ApiException catch (e) {
       if (!mounted) return;
       setState(() {

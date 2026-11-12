@@ -15,12 +15,14 @@ import '../../core/system_api.dart';
 import '../../core/theme.dart';
 import '../../models/image_brief.dart';
 import '../../models/tag.dart';
+import '../../widgets/capsule_toast.dart';
 import '../../widgets/drag_through.dart';
 import '../../widgets/grid_thumb.dart';
 import '../../widgets/pager_bar.dart';
 import '../common/text_prompt_dialog.dart';
 import '../detail/image_detail_page.dart';
 import '../settings/pages/tagging_settings_page.dart';
+import '../settings/server_settings.dart';
 
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
@@ -99,10 +101,8 @@ class _TagsPageState extends ConsumerState<TagsPage> {
     ];
   }
 
-  void _toast(String message) {
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(content: Text(message)));
+  void _toast(String message, {bool error = false}) {
+    showCapsuleToast(context, message, error: error);
   }
 
   /// 统一的写操作：成功 → 提示 + 通知各页刷新；失败 → 提示错误。
@@ -117,7 +117,7 @@ class _TagsPageState extends ConsumerState<TagsPage> {
       ref.read(tagRevisionProvider.notifier).bump();
     } on ApiException catch (e) {
       if (!mounted) return;
-      _toast('操作失败：${e.message}');
+      _toast('操作失败：${e.message}', error: true);
     }
   }
 
@@ -131,6 +131,8 @@ class _TagsPageState extends ConsumerState<TagsPage> {
         await _promptRename(item);
       case _TagAction.merge:
         await _promptMerge(item);
+      case _TagAction.edit:
+        await _editTag(item);
       case _TagAction.delete:
         await _confirmDelete(item);
     }
@@ -192,6 +194,95 @@ class _TagsPageState extends ConsumerState<TagsPage> {
     await _run(() => _api.mergeTags([item.tag], to), '已合并到「$to」');
   }
 
+  /// 多源合并：勾选多个标签并入一个目标（后端 `sources` 本来就是列表）。
+  ///
+  /// 单标签合并走条目菜单里的「合并到…」；这里覆盖「一堆相似说法收拢成一个
+  /// 展示名」的场景（黑丝 / 黑色丝袜 / 透视黑袜 → 黑丝），一次请求完成。
+  Future<void> _multiMerge() async {
+    if (_tags.isEmpty) return;
+    final result = await showDialog<_MergeResult>(
+      context: context,
+      builder: (_) => _MergeTagsDialog(tags: _tags),
+    );
+    if (result == null || !mounted) return;
+    final names = result.sources.length == 1
+        ? '「${result.sources.first}」'
+        : '${result.sources.length} 个标签';
+    await _run(
+      () => _api.mergeTags(result.sources, result.target),
+      '已把$names合并到「${result.target}」',
+    );
+  }
+
+  /// 编辑单个标签的全部候选参数（三点菜单「编辑候选…」）。
+  ///
+  /// min_score / 模板快照都挂在词表行上：先按标签名找到候选行，再用与设置页
+  /// 同一个编辑对话框（含阈值试算、继承开关）。不在候选集的纯手动标签没有
+  /// 候选参数可编辑。
+  Future<void> _editTag(TagCount item) async {
+    VocabularyItem? found;
+    var globalTemplate = systemTagPromptTemplate;
+    var globalMin = 0.1;
+    try {
+      final vocab = await _api.vocabulary();
+      for (final v in vocab) {
+        if (v.tag == item.tag) {
+          found = v;
+          break;
+        }
+      }
+      final settings = await SystemApi(ref.read(apiClientProvider))
+          .taggingSettings();
+      final t = settings.promptTemplate.trim();
+      if (t.isNotEmpty) globalTemplate = t;
+      globalMin = settings.minScore;
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      _toast('读取打标参数失败：${e.message}', error: true);
+      return;
+    }
+    if (!mounted) return;
+    if (found == null) {
+      _toast('「${item.tag}」不在打标候选集中，无候选参数可编辑');
+      return;
+    }
+    final vocabItem = found;
+    final edited = await showDialog<VocabularyEditResult>(
+      context: context,
+      builder: (_) => VocabularyEditDialog(
+        client: _api.client,
+        item: vocabItem,
+        globalTemplate: globalTemplate,
+        globalMinScore: globalMin,
+      ),
+    );
+    if (edited == null || !mounted) return;
+    try {
+      // 与设置页同一套提交语义：inherit_* 为 true 时对应值字段不下发（互斥）。
+      final tagJob = await _api.updateVocabulary(
+        vocabItem.id,
+        tag: edited.tag,
+        embeddingText: edited.embeddingText,
+        promptTemplate: edited.inheritPromptTemplate
+            ? null
+            : edited.promptTemplate,
+        minScore: edited.minScore,
+        inheritMinScore: edited.inheritMinScore ? true : null,
+        inheritPromptTemplate: edited.inheritPromptTemplate ? true : null,
+      );
+      if (!mounted) return;
+      _toast(
+        tagJob.isNotEmpty
+            ? '已保存「${edited.tag}」，后台正在重算该标签'
+            : '已保存「${edited.tag}」',
+      );
+      ref.read(tagRevisionProvider.notifier).bump();
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      _toast('保存失败：${e.message}', error: true);
+    }
+  }
+
   Future<void> _confirmDelete(TagCount item) async {
     final confirmed = await showDialog<bool>(
       context: context,
@@ -217,7 +308,8 @@ class _TagsPageState extends ConsumerState<TagsPage> {
 
   /// 新建标签：往标签候选集里加一条。
   ///
-  /// 模板两级生效：留空 = 跟随全局模板；填了只对这个标签生效，且必须含 `{label}`。
+  /// 模板两级生效：留空 = 后端取当时全局模板写入本行快照（v1.74.1，此后改
+  /// 全局不影响该标签）；填了只对这个标签生效，且必须含 `{label}`。
   /// 编码文本（v1.66）留空 = 直接用标签名参与比对。
   Future<void> _createTag() async {
     // 先取当前全局模板，把它**预填**进对话框：用户能直接看见默认长什么样、
@@ -229,7 +321,7 @@ class _TagsPageState extends ConsumerState<TagsPage> {
       final current = settings.promptTemplate.trim();
       if (current.isNotEmpty) globalTemplate = current;
     } on ApiException {
-      // 忽略：拿不到全局模板时用系统默认，语义仍然是「跟随全局」。
+      // 忽略：拿不到全局模板时用系统默认。
     }
     if (!mounted) return;
 
@@ -252,7 +344,7 @@ class _TagsPageState extends ConsumerState<TagsPage> {
     } on ApiException catch (e) {
       if (!mounted) return;
       setState(() => _creating = false);
-      _toast('新建失败：${e.message}');
+      _toast('新建失败：${e.message}', error: true);
     }
   }
 
@@ -270,6 +362,11 @@ class _TagsPageState extends ConsumerState<TagsPage> {
       appBar: AppBar(
         title: const Text('标签管理'),
         actions: [
+          IconButton(
+            onPressed: _tags.isEmpty ? null : _multiMerge,
+            icon: const Icon(LucideIcons.merge),
+            tooltip: '多选合并',
+          ),
           IconButton(
             onPressed: _load,
             icon: const Icon(LucideIcons.refreshCw),
@@ -463,6 +560,11 @@ class _TagsPageState extends ConsumerState<TagsPage> {
                     _menuEntry(LucideIcons.pencil, '重命名', _TagAction.rename),
                     _menuEntry(LucideIcons.merge, '合并到…', _TagAction.merge),
                     _menuEntry(
+                      LucideIcons.settings2,
+                      '编辑候选…',
+                      _TagAction.edit,
+                    ),
+                    _menuEntry(
                       LucideIcons.trash2,
                       '全局删除',
                       _TagAction.delete,
@@ -503,7 +605,7 @@ class _TagsPageState extends ConsumerState<TagsPage> {
 }
 
 /// 标签项的操作项。
-enum _TagAction { images, rename, merge, delete }
+enum _TagAction { images, rename, merge, edit, delete }
 
 /// 某个标签下的图片网格：`tagImages` 取 id → `batchBriefs` → 点开详情。
 class _TagImagesPage extends StatefulWidget {
@@ -527,14 +629,14 @@ class _TagImagesPageState extends State<_TagImagesPage> {
   final ScrollController _scroll = ScrollController();
 
   List<ImageBrief> _items = const [];
-  int _offset = 0;
+  int _page = 1;
   int _total = 0;
+  int _totalPages = 0;
   bool _loading = true;
   ApiException? _error;
 
-  int get _pageIndex => _offset ~/ _pageSize + 1;
-  bool get _hasPrev => _offset > 0;
-  bool get _hasNext => _offset + _items.length < _total;
+  bool get _hasPrev => _page > 1;
+  bool get _hasNext => _page < _totalPages;
 
   @override
   void initState() {
@@ -548,28 +650,29 @@ class _TagImagesPageState extends State<_TagImagesPage> {
     super.dispose();
   }
 
-  /// 按 offset 翻页：只取这一页的 id，再批量换 brief。
-  Future<void> _load({int? offset}) async {
-    final target = offset ?? _offset;
-    if (target < 0) return;
+  /// 按页码取数：只取这一页的 id，再批量换 brief。
+  Future<void> _load({int? page}) async {
+    final target = page ?? _page;
+    if (target < 1) return;
     // 真正换了页才回顶；同页静默刷新（标签变动信号）不该把视口拽走。
-    final paged = target != _offset;
+    final paged = target != _page;
     setState(() {
       _loading = true;
       _error = null;
     });
     try {
-      final page = await _library.tagImages(
+      final resp = await _library.tagImages(
         widget.tag,
         limit: _pageSize,
-        offset: target,
+        page: target,
       );
-      final briefs = await _gallery.batchBriefs(page.ids);
+      final briefs = await _gallery.batchBriefs(resp.ids);
       if (!mounted) return;
       setState(() {
         _items = briefs;
-        _offset = page.offset;
-        _total = page.total;
+        _page = resp.page > 0 ? resp.page : target;
+        _total = resp.total;
+        _totalPages = resp.totalPages;
         _loading = false;
       });
       if (paged && _scroll.hasClients) _scroll.jumpTo(0);
@@ -581,6 +684,9 @@ class _TagImagesPageState extends State<_TagImagesPage> {
       });
     }
   }
+
+  /// 页码直达。
+  Future<void> _jumpToPage(int target) => _load(page: target);
 
   Future<void> _openDetail(ImageBrief brief) {
     return Navigator.of(context).push(
@@ -635,7 +741,7 @@ class _TagImagesPageState extends State<_TagImagesPage> {
         icon: LucideIcons.imageOff,
         title: _total == 0 ? '该标签下暂无图片' : '这一页是空的',
         message: _total == 0 ? '图片被删除或标签被移除后，这里会自动更新。' : '共 $_total 张，回上一页看看。',
-        onRetry: _hasPrev ? () => _load(offset: _offset - _pageSize) : null,
+        onRetry: _hasPrev ? () => _load(page: _page - 1) : null,
       );
     }
     return Column(
@@ -668,11 +774,11 @@ class _TagImagesPageState extends State<_TagImagesPage> {
     );
   }
 
-  /// 分页条：offset 分页，按 total 判断有没有下一页；页码可点直达。
+  /// 分页条：页码分页，total_pages 判断有没有下一页；页码可点直达。
   Widget _pager() {
-    final from = _offset + 1;
-    final to = _offset + _items.length;
-    final pages = _total > 0 ? (_total / _pageSize).ceil() : null;
+    final from = (_page - 1) * _pageSize + 1;
+    final to = (_page - 1) * _pageSize + _items.length;
+    final pages = _totalPages > 0 ? _totalPages : null;
     return Container(
       padding: const EdgeInsets.fromLTRB(20, 10, 20, 12),
       decoration: const BoxDecoration(
@@ -682,13 +788,14 @@ class _TagImagesPageState extends State<_TagImagesPage> {
       child: Column(
         children: [
           PagerBar(
-            page: _pageIndex,
+            page: _page,
             pageCount: pages,
             total: _total > 0 ? _total : null,
             pageSize: _pageSize,
             loading: _loading,
-            onPrev: _hasPrev ? () => _load(offset: _offset - _pageSize) : null,
-            onNext: _hasNext ? () => _load(offset: _offset + _pageSize) : null,
+            onPrev: _hasPrev ? () => _load(page: _page - 1) : null,
+            onNext: _hasNext ? () => _load(page: _page + 1) : null,
+            onJump: pages != null && pages > 1 ? _jumpToPage : null,
           ),
           if (_total > 0) ...[
             const SizedBox(height: 6),
@@ -903,6 +1010,202 @@ class _StatusView extends StatelessWidget {
   }
 }
 
+/// 多源合并对话框的返回值。
+class _MergeResult {
+  const _MergeResult({required this.sources, required this.target});
+
+  /// 被合并的标签名（合并后删除，图片标签并入目标）。
+  final List<String> sources;
+
+  /// 目标标签名（不存在时后端自动创建候选）。
+  final String target;
+}
+
+/// 多选合并：勾选若干标签 + 填目标名，一次请求合并。
+///
+/// 列表复用整页数据（含张数），带本地搜索；目标名可以填已有标签，
+/// 也可以填新名字（后端自动建候选）。
+class _MergeTagsDialog extends StatefulWidget {
+  const _MergeTagsDialog({required this.tags});
+
+  final List<TagCount> tags;
+
+  @override
+  State<_MergeTagsDialog> createState() => _MergeTagsDialogState();
+}
+
+class _MergeTagsDialogState extends State<_MergeTagsDialog> {
+  final TextEditingController _search = TextEditingController();
+  final TextEditingController _target = TextEditingController();
+
+  final Set<String> _selected = {};
+  String _query = '';
+
+  @override
+  void dispose() {
+    _search.dispose();
+    _target.dispose();
+    super.dispose();
+  }
+
+  List<TagCount> get _filtered {
+    final q = _query.trim().toLowerCase();
+    if (q.isEmpty) return widget.tags;
+    return [
+      for (final t in widget.tags)
+        if (t.tag.toLowerCase().contains(q)) t,
+    ];
+  }
+
+  bool get _targetValid {
+    final target = _target.text.trim();
+    return target.isNotEmpty && !_selected.contains(target);
+  }
+
+  bool get _canSubmit => _selected.isNotEmpty && _targetValid;
+
+  void _submit() {
+    if (!_canSubmit) return;
+    Navigator.of(context).pop(
+      _MergeResult(
+        sources: _selected.toList()..sort(),
+        target: _target.text.trim(),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final items = _filtered;
+    return AlertDialog(
+      title: const Text('多选合并标签'),
+      content: SizedBox(
+        width: 440,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              '勾选要合并的标签（可多选），填入目标标签名；合并后源标签被删除，'
+              '图片标签改为目标标签。',
+              style: TextStyle(
+                fontSize: 12.5,
+                height: 1.5,
+                color: AppColors.textSecondary,
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              onTapOutside: dismissKeyboardOnTapOutside,
+              controller: _search,
+              onChanged: (value) => setState(() => _query = value),
+              textInputAction: TextInputAction.search,
+              decoration: InputDecoration(
+                isDense: true,
+                hintText: '搜索标签名',
+                prefixIcon: const Icon(LucideIcons.search, size: 18),
+                suffixIcon: _query.isEmpty
+                    ? null
+                    : IconButton(
+                        onPressed: () {
+                          _search.clear();
+                          setState(() => _query = '');
+                        },
+                        icon: const Icon(LucideIcons.x, size: 16),
+                        tooltip: '清除',
+                      ),
+              ),
+            ),
+            const SizedBox(height: 8),
+            Flexible(
+              child: items.isEmpty
+                  ? const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 24),
+                      child: Center(
+                        child: Text(
+                          '没有匹配的标签',
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            color: AppColors.textTertiary,
+                          ),
+                        ),
+                      ),
+                    )
+                  : ListView.builder(
+                      shrinkWrap: true,
+                      itemCount: items.length,
+                      itemBuilder: (context, index) {
+                        final item = items[index];
+                        final checked = _selected.contains(item.tag);
+                        return CheckboxListTile(
+                          dense: true,
+                          value: checked,
+                          controlAffinity: ListTileControlAffinity.leading,
+                          onChanged: (value) => setState(() {
+                            if (value == true) {
+                              _selected.add(item.tag);
+                            } else {
+                              _selected.remove(item.tag);
+                            }
+                          }),
+                          title: Text(
+                            item.tag,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontSize: 13.5),
+                          ),
+                          subtitle: Text(
+                            '${item.count} 张',
+                            style: const TextStyle(
+                              fontSize: 11.5,
+                              color: AppColors.textTertiary,
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              onTapOutside: dismissKeyboardOnTapOutside,
+              controller: _target,
+              autofocus: false,
+              textInputAction: TextInputAction.done,
+              onSubmitted: (_) => _submit(),
+              decoration: InputDecoration(
+                labelText: '目标标签名',
+                hintText: '合并到哪个标签',
+                helperText: _selected.isEmpty
+                    ? '先在上方勾选至少一个源标签'
+                    : '已选 ${_selected.length} 个源标签；目标名不能与源标签相同',
+                errorText:
+                    _target.text.trim().isNotEmpty &&
+                        _selected.contains(_target.text.trim())
+                    ? '目标名与已选源标签重复'
+                    : null,
+                prefixIcon: const Icon(LucideIcons.merge, size: 18),
+              ),
+              onChanged: (_) => setState(() {}),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: _canSubmit ? _submit : null,
+          child: Text(
+            _selected.isEmpty ? '合并' : '合并 ${_selected.length} 个标签',
+          ),
+        ),
+      ],
+    );
+  }
+}
+
 /// 新建标签对话框的返回值。
 class _NewTag {
   const _NewTag({
@@ -924,8 +1227,8 @@ class _NewTag {
 /// 想让多种说法命中同一个展示名时才需要填它（如展示名「黑丝」→ 编码「黑色的丝袜」）。
 ///
 /// 提示模板**预填当前全局模板**：看得见默认长什么样，也能就地改。
-/// 提交时如果没改过（等于 [globalTemplate]）仍然送空串 = 跟随全局 ——
-/// 这样以后在「打标参数」里改全局模板，这一行会跟着变，不会被悄悄钉死。
+/// 提交时如果没改过（等于 [globalTemplate]）仍然送空串 —— v1.74.1 起后端
+/// 取当前全局值写入本行快照（此后改全局模板不会影响这一行）。
 class _NewTagDialog extends StatefulWidget {
   const _NewTagDialog({required this.globalTemplate});
 
@@ -959,7 +1262,7 @@ class _NewTagDialogState extends State<_NewTagDialog> {
       return;
     }
     final typed = _template.text.trim();
-    // 没动过就是跟随全局（后端：空串 = 用 tagging_config 的模板）。
+    // 没动过就送空串（v1.74.1：后端取当前全局模板写入本行快照）。
     final template = typed == widget.globalTemplate.trim() ? '' : typed;
     if (template.isNotEmpty && !template.contains('{label}')) {
       setState(() => _error = '自定义模板必须含 {label} 占位符');
@@ -1050,7 +1353,7 @@ class _NewTagDialogState extends State<_NewTagDialog> {
                   decoration: const InputDecoration(
                     labelText: '提示模板',
                     hintText: systemTagPromptTemplate,
-                    helperText: '已填入当前全局模板；不改 = 继续跟随全局，改了就只对这个标签生效',
+                    helperText: '已填入当前全局模板；v1.74.1 起提交后即为本标签的快照，之后改全局模板不再影响它',
                     helperMaxLines: 2,
                     prefixIcon: Icon(LucideIcons.terminal, size: 18),
                   ),

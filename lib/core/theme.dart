@@ -143,11 +143,6 @@ ThemeData buildAppTheme() {
     sliderTheme: const SliderThemeData(
       allowedInteraction: SliderInteraction.slideOnly,
     ),
-    snackBarTheme: const SnackBarThemeData(
-      backgroundColor: AppColors.surfaceHigh,
-      contentTextStyle: TextStyle(color: AppColors.textPrimary),
-      behavior: SnackBarBehavior.floating,
-    ),
     switchTheme: SwitchThemeData(
       thumbColor: WidgetStateProperty.resolveWith(
         (states) => states.contains(WidgetState.selected)

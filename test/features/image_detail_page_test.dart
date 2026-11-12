@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -207,6 +208,27 @@ void main() {
           .where((p) => p.ref.cacheKey == 'file:7'),
       isNotEmpty,
     );
+  });
+
+  testWidgets('Android 上操作区有「设为壁纸」入口', (tester) async {
+    await pumpDetail(tester);
+
+    expect(find.text('设为壁纸'), findsOneWidget);
+    // 三个动作按钮并排，仍在同一行里。
+    expect(find.text('以图搜图'), findsOneWidget);
+    expect(find.text('放大查看'), findsOneWidget);
+  });
+
+  testWidgets('非 Android 平台不显示壁纸入口', (tester) async {
+    // 必须在测试体内复位：testWidgets 结束时会校验 foundation 调试变量，
+    // addTearDown 跑在那之后，会直接判失败。
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    try {
+      await pumpDetail(tester);
+      expect(find.text('设为壁纸'), findsNothing);
+    } finally {
+      debugDefaultTargetPlatformOverride = null;
+    }
   });
 }
 

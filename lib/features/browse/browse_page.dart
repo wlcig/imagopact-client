@@ -16,6 +16,7 @@ import '../../core/theme.dart';
 import '../../core/thumb_size.dart';
 import '../../models/image_brief.dart';
 import '../../widgets/brand_loading.dart';
+import '../../widgets/capsule_toast.dart';
 import '../detail/image_detail_page.dart';
 import '../discovery/discovery_page.dart';
 import '../search/search_page.dart';
@@ -110,9 +111,15 @@ class _BrowsePageState extends ConsumerState<BrowsePage>
   /// 200ms 那种慢吞吞的淡入会显得发黏，这里压到 90ms。
   static const Duration _lockBadgeFade = Duration(milliseconds: 90);
   Timer? _rotateTimer;
-  Timer? _toastTimer;
-  _ToastData? _toast;
-  bool _toastVisible = false;
+
+  /// 已经画出至少一帧画面的页下标；-1 = 还没有任何图显示。
+  /// 自动轮换的计时从「图真的看得见」才开始——首屏取图慢时不会计时到点
+  /// 就连跳几页（用户只看到取图转圈，背后已经翻了 N 张）。
+  int _shownIndex = -1;
+
+  /// 当前页开始等出画的时刻；用于超时兜底（坏图一直出不了画面时
+  /// 轮播不至于永久停摆）。
+  DateTime? _rotateWaitSince;
 
   /// 首屏也要预取一批（`_onPageChanged` 只在翻页时触发）。
   bool _prefetchSeeded = false;
@@ -244,7 +251,6 @@ class _BrowsePageState extends ConsumerState<BrowsePage>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _rotateTimer?.cancel();
-    _toastTimer?.cancel();
     _lockBadgeTimer?.cancel();
     _firstFrameFallback?.cancel();
     _splashFadeTimer?.cancel();
@@ -323,6 +329,9 @@ class _BrowsePageState extends ConsumerState<BrowsePage>
     _fallbackElapsed = false;
     _splashVisible = true;
     _splashOpacity = 1;
+    // 重开一轮：出画状态一起复位，轮换计时等第一张真的画出来再起算。
+    _shownIndex = -1;
+    _rotateWaitSince = null;
   }
 
   // ---------------- 自动轮换 ----------------
@@ -331,6 +340,7 @@ class _BrowsePageState extends ConsumerState<BrowsePage>
   /// 这就是「单击显示界面后暂停滚动」。
   void _scheduleRotation() {
     _rotateTimer?.cancel();
+    _rotateWaitSince = null;
     if (!widget.active || _pinned || _chromeVisible) return;
     final interval = ref.read(appSettingsProvider).playbackIntervalMs;
     if (interval <= 0) return;
@@ -351,6 +361,18 @@ class _BrowsePageState extends ConsumerState<BrowsePage>
     if (items.isEmpty) {
       _scheduleRotation();
       return;
+    }
+    // 当前这张还没画出任何一帧（首屏取图中 / 该页仍在解码）：不计时不跳页。
+    // 出画后 _markFirstFrame 会重新排程，间隔从「看得见」那一刻起算；
+    // 超过 15s 仍无画面（坏图只挂着错误占位）就照常前进，不让轮播停摆。
+    if (_shownIndex != _index) {
+      final since = _rotateWaitSince ??= DateTime.now();
+      if (DateTime.now().difference(since) <
+          const Duration(seconds: 15)) {
+        _rotateTimer = Timer(const Duration(milliseconds: 1500), _rotateNext);
+        return;
+      }
+      _rotateWaitSince = null;
     }
     if (_index + 1 < items.length) {
       _goTo(_index + 1);
@@ -515,26 +537,26 @@ class _BrowsePageState extends ConsumerState<BrowsePage>
     _scheduleRotation();
   }
 
+  /// 喜欢 / 收藏 / 固定等操作的瞬时提示：转全局顶部胶囊（灵动岛式）。
   void _showToast(
     String text, {
     IconData icon = LucideIcons.info,
     Color color = Colors.white,
   }) {
-    _toastTimer?.cancel();
-    setState(() {
-      _toast = _ToastData(text, icon, color);
-      _toastVisible = true;
-    });
-    _toastTimer = Timer(const Duration(milliseconds: 1500), () {
-      if (!mounted) return;
-      setState(() => _toastVisible = false);
-    });
+    showCapsuleToast(context, text, icon: icon, iconColor: color);
   }
 
-  /// 首张高清图已经画出来了：撤掉等待版式。
+  /// 首张高清图已经画出来了：撤掉等待版式，并让轮换计时从现在起算。
   void _markFirstFrame() {
     if (!mounted) return;
+    // PhotoStage 只在当前页挂了首帧回调；这里把「这一页看得见」记下，
+    // _rotateNext 的出画闸门据此放行。
+    _shownIndex = _index;
+    _rotateWaitSince = null;
     _revealImage(fade: true);
+    // 翻页瞬间排的那次计时作废，间隔从图真正显示时重新起算
+    //（慢图不再「计时到了图还没见着就被跳过」）。
+    _scheduleRotation();
   }
 
   /// 当前页的底图（模糊小图）画出了内容：
@@ -844,7 +866,6 @@ class _BrowsePageState extends ConsumerState<BrowsePage>
                   onLongPress: () => _openDetail(_controller.items[index]),
                 ),
               ),
-              _ToastLayer(toast: _toast, visible: _toastVisible),
               _Chrome(
                 visible: _chromeVisible,
                 pinned: _pinned,
@@ -976,65 +997,6 @@ class _LockBadge extends StatelessWidget {
               locked ? LucideIcons.lock : LucideIcons.lockOpen,
               size: 20,
               color: locked ? AppColors.accent : Colors.white,
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-/// 一条瞬时不打断画面的提示（收藏 / 固定 …）。
-class _ToastData {
-  const _ToastData(this.text, this.icon, this.color);
-
-  final String text;
-  final IconData icon;
-  final Color color;
-}
-
-/// 收藏 / 固定等操作的瞬时提示：沉浸观看时不打断画面。
-class _ToastLayer extends StatelessWidget {
-  const _ToastLayer({required this.toast, required this.visible});
-
-  final _ToastData? toast;
-  final bool visible;
-
-  @override
-  Widget build(BuildContext context) {
-    final data = toast;
-    if (data == null) return const SizedBox.shrink();
-    return Positioned(
-      left: 0,
-      right: 0,
-      bottom: 96,
-      child: IgnorePointer(
-        child: AnimatedOpacity(
-          opacity: visible ? 1 : 0,
-          duration: const Duration(milliseconds: 200),
-          child: Center(
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
-              decoration: BoxDecoration(
-                color: Colors.black.withValues(alpha: 0.62),
-                borderRadius: BorderRadius.circular(999),
-                border: Border.all(color: data.color.withValues(alpha: 0.38)),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(data.icon, size: 16, color: data.color),
-                  const SizedBox(width: 8),
-                  Text(
-                    data.text,
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 13,
-                      fontWeight: FontWeight.w500,
-                    ),
-                  ),
-                ],
-              ),
             ),
           ),
         ),

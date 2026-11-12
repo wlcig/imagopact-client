@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
+import '../../../widgets/capsule_toast.dart';
 import '../../../core/api_client.dart';
 import '../../../core/providers.dart';
 import '../../../core/system_api.dart';
@@ -68,15 +69,11 @@ class _ExcludeSettingsPageState extends ConsumerState<ExcludeSettingsPage> {
         _saving = false;
         _updatedAt = DateTime.now();
       });
-      ScaffoldMessenger.of(context)
-        ..hideCurrentSnackBar()
-        ..showSnackBar(const SnackBar(content: Text('全局排除已保存，出图即时生效')));
+      showCapsuleToast(context, '全局排除已保存，出图即时生效');
     } on ApiException catch (e) {
       if (!mounted) return;
       setState(() => _saving = false);
-      ScaffoldMessenger.of(context)
-        ..hideCurrentSnackBar()
-        ..showSnackBar(SnackBar(content: Text('保存失败：${e.message}')));
+      showCapsuleToast(context, '保存失败：${e.message}', error: true);
     }
   }
 

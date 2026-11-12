@@ -8,6 +8,7 @@ import '../../core/layout.dart';
 import '../../core/providers.dart';
 import '../../core/theme.dart';
 import '../../models/duplicate.dart';
+import '../../widgets/capsule_toast.dart';
 import '../../widgets/id_thumb.dart';
 import '../../widgets/pager_bar.dart';
 import '../merge/folder_groups_page.dart';
@@ -138,23 +139,18 @@ class _DuplicatesPageState extends ConsumerState<DuplicatesPage> {
           .read(apiClientProvider)
           .addDuplicateExclusions(pairs);
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('已标记 ${result.added} 对为「不是重复」'
-              '${result.ignored > 0 ? '（${result.ignored} 对已存在）' : ''}'),
-        ),
+      showCapsuleToast(
+        context,
+        '已标记 ${result.added} 对为「不是重复」'
+            '${result.ignored > 0 ? '（${result.ignored} 对已存在）' : ''}',
       );
       await _load();
     } on ApiException catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(e.display)),
-      );
+      showCapsuleToast(context, e.display, error: true);
     } on Object catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(toApiException(e).display)),
-      );
+      showCapsuleToast(context, toApiException(e).display, error: true);
     } finally {
       if (mounted) setState(() => _busy = null);
     }
@@ -167,20 +163,14 @@ class _DuplicatesPageState extends ConsumerState<DuplicatesPage> {
     try {
       await ref.read(apiClientProvider).deleteDuplicateExclusions(pairs);
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('已撤销，这些图片重新参与检测')),
-      );
+      showCapsuleToast(context, '已撤销，这些图片重新参与检测');
       await _load();
     } on ApiException catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(e.display)),
-      );
+      showCapsuleToast(context, e.display, error: true);
     } on Object catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(toApiException(e).display)),
-      );
+      showCapsuleToast(context, toApiException(e).display, error: true);
     } finally {
       if (mounted) setState(() => _busy = null);
     }
@@ -191,8 +181,9 @@ class _DuplicatesPageState extends ConsumerState<DuplicatesPage> {
     if (text.isEmpty) return;
     await Clipboard.setData(ClipboardData(text: text));
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text('已复制 ${paths.where((p) => p.isNotEmpty).length} 个路径')),
+    showCapsuleToast(
+      context,
+      '已复制 ${paths.where((p) => p.isNotEmpty).length} 个路径',
     );
   }
 
@@ -811,9 +802,7 @@ class _ImageRow extends StatelessWidget {
                       ClipboardData(text: image.filePath),
                     );
                     if (!context.mounted) return;
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(content: Text('路径已复制')),
-                    );
+                    showCapsuleToast(context, '路径已复制');
                   },
             icon: const Icon(LucideIcons.copy, size: 15),
             tooltip: '复制路径',

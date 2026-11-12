@@ -1,10 +1,12 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/api_client.dart';
+import '../../widgets/capsule_toast.dart';
 import '../../core/keyboard.dart';
 import '../../core/library_api.dart';
 import '../../core/providers.dart';
@@ -270,8 +272,6 @@ class _AppRuntimeSettingsSectionState extends State<AppRuntimeSettingsSection> {
     'task_max_attempts': '任务最大重试次数',
     // ef_search 是查询期候选队列长度，不是质量档位；且会被 search_recall_depth 对齐。
     'hnsw_ef_search': '向量检索候选窗口（ef_search）',
-    // 只作用于 /api/search/path 的字面相似度，别和 search_min_score（向量余弦）混。
-    'pg_trgm_similarity_threshold': '路径搜索相似度阈值',
     'search_min_score': '检索相似度下限',
     'search_recall_depth': '向量召回窗口',
     'suggest_min_score': '推荐候选池相似度下限',
@@ -430,14 +430,7 @@ class _AppRuntimeSettingsSectionState extends State<AppRuntimeSettingsSection> {
   }
 
   void _snack(String text, {bool error = false}) {
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(
-        SnackBar(
-          content: Text(text),
-          backgroundColor: error ? AppColors.danger : null,
-        ),
-      );
+    showCapsuleToast(context, text, error: error);
   }
 
   @override
@@ -705,6 +698,47 @@ class _AppRuntimeSettingsSectionState extends State<AppRuntimeSettingsSection> {
 
 // ---------------------------------------------------------------- 打标参数
 
+/// 阈值滑杆的映射曲线。
+///
+/// SigLIP 相似度的有效区间集中在低段（实测 0.15 以上就很少有匹配），
+/// 线性 0–1 滑杆一格 0.05 就跨掉半个有效范围。用平方曲线：
+/// 滑杆前半程只覆盖 0–0.25（分辨率约 0.005/格），后半程才是 0.25–1 的
+/// 极端值区；拖到 0.5 之后就都是「基本不匹配」的范围了。
+double minScoreSliderToValue(double t) => t * t;
+
+double minScoreValueToSlider(double v) =>
+    v <= 0 ? 0 : math.sqrt(v.clamp(0.0, 1.0).toDouble());
+
+double _roundScore(double v) => double.parse(v.toStringAsFixed(3));
+
+/// 阈值微调步长：滑杆负责粗调，− / + 按钮每次精确走 0.001（与提交精度一致）。
+const double kMinScoreStep = 0.001;
+
+/// 阈值微调按钮（− / +）：滑杆即使有平方曲线，手指一蹭也可能跨好几个
+/// 0.01；按钮单击每次只动一步，适合在有效区间内精调。
+class ScoreNudgeButton extends StatelessWidget {
+  const ScoreNudgeButton({
+    super.key,
+    required this.icon,
+    required this.tooltip,
+    this.onPressed,
+  });
+
+  final IconData icon;
+  final String tooltip;
+  final VoidCallback? onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    return IconButton(
+      onPressed: onPressed,
+      icon: Icon(icon, size: 18),
+      visualDensity: VisualDensity.compact,
+      tooltip: tooltip,
+    );
+  }
+}
+
 /// 打标参数（`GET/PUT /api/settings/tagging`）：提示模板、每图上限、相似度下限、自动打标开关。
 class TaggingSettingsSection extends StatefulWidget {
   const TaggingSettingsSection({super.key, required this.client});
@@ -786,7 +820,7 @@ class _TaggingSettingsSectionState extends State<TaggingSettingsSection> {
       );
       if (!mounted) return;
       setState(() => _saving = false);
-      _snack('打标参数已保存；模板变更只影响之后重新打标的图片');
+      _snack('打标参数已保存；模板 / 下限作为新建候选的默认值，已有候选不受影响');
     } on ApiException catch (e) {
       if (!mounted) return;
       setState(() => _saving = false);
@@ -795,14 +829,7 @@ class _TaggingSettingsSectionState extends State<TaggingSettingsSection> {
   }
 
   void _snack(String text, {bool error = false}) {
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(
-        SnackBar(
-          content: Text(text),
-          backgroundColor: error ? AppColors.danger : null,
-        ),
-      );
+    showCapsuleToast(context, text, error: error);
   }
 
   @override
@@ -851,7 +878,8 @@ class _TaggingSettingsSectionState extends State<TaggingSettingsSection> {
           minLines: 2,
           decoration: const InputDecoration(
             labelText: '标签提示模板',
-            helperText: '必须包含 {label} 占位符，最多 400 字；改动后需重新打标才生效',
+            helperText:
+                '必须包含 {label} 占位符，最多 400 字；v1.74.1 起作为新建候选的默认模板，已有候选各自持有快照不受影响',
             helperMaxLines: 2,
           ),
         ),
@@ -880,7 +908,7 @@ class _TaggingSettingsSectionState extends State<TaggingSettingsSection> {
               ),
             ),
             Text(
-              _minScore.toStringAsFixed(2),
+              _minScore.toStringAsFixed(3),
               style: const TextStyle(
                 fontSize: 13,
                 fontFamily: 'monospace',
@@ -889,18 +917,45 @@ class _TaggingSettingsSectionState extends State<TaggingSettingsSection> {
             ),
           ],
         ),
-        Slider(
-          value: _minScore,
-          min: 0,
-          max: 1,
-          divisions: 20,
-          label: _minScore.toStringAsFixed(2),
-          onChanged: (value) => setState(
-            () => _minScore = double.parse(value.toStringAsFixed(2)),
-          ),
+        Row(
+          children: [
+            ScoreNudgeButton(
+              icon: LucideIcons.minus,
+              tooltip: '减小 ${kMinScoreStep.toStringAsFixed(2)}',
+              onPressed: _minScore > 0
+                  ? () => setState(
+                      () => _minScore = _roundScore(
+                        (_minScore - kMinScoreStep).clamp(0.0, 1.0).toDouble(),
+                      ),
+                    )
+                  : null,
+            ),
+            Expanded(
+              child: Slider(
+                value: minScoreValueToSlider(_minScore),
+                min: 0,
+                max: 1,
+                label: _minScore.toStringAsFixed(3),
+                onChanged: (t) => setState(
+                  () => _minScore = _roundScore(minScoreSliderToValue(t)),
+                ),
+              ),
+            ),
+            ScoreNudgeButton(
+              icon: LucideIcons.plus,
+              tooltip: '增大 ${kMinScoreStep.toStringAsFixed(2)}',
+              onPressed: _minScore < 1
+                  ? () => setState(
+                      () => _minScore = _roundScore(
+                        (_minScore + kMinScoreStep).clamp(0.0, 1.0).toDouble(),
+                      ),
+                    )
+                  : null,
+            ),
+          ],
         ),
         const Text(
-          '低于该值的候选标签不写入库，默认 0.1。',
+          '低于该值的候选标签不写入库，默认 0.1。仅作用于新建候选（已有候选各持快照）。',
           style: TextStyle(fontSize: 11.5, color: AppColors.textTertiary),
         ),
         const SizedBox(height: 14),
@@ -940,20 +995,61 @@ class _VocabularySectionState extends ConsumerState<VocabularySection> {
   bool _busy = false;
   ApiException? _error;
 
-  /// 当前生效的全局提示模板：新建 / 编辑时预填进对话框，让「留空跟随全局」
-  /// 有一个看得见的具体值；拿不到就用系统默认。
+  /// 当前生效的全局提示模板：新建 / 编辑时预填进对话框，让「留空 = 按当前
+  /// 全局值写快照」有一个看得见的具体值；拿不到就用系统默认。
   String _globalTemplate = systemTagPromptTemplate;
+
+  /// 当前全局相似度下限：对话框里「跟随全局」时显示这个具体值。
+  double _globalMinScore = 0.1;
+
+  /// 单标签重绑状态（v1.74.14）：改编码文本 / 模板 / 阈值后端会跑单标签
+  /// 重绑（集合 SQL 无百分比），这里轮询进度，结束后静默刷新绑定数。
+  TagRebindStatus? _rebind;
+  Timer? _rebindTimer;
+  bool _rebindWasRunning = false;
+
+  Future<void> _pollRebind() async {
+    try {
+      final s = await _api.tagRebindStatus();
+      if (!mounted) return;
+      setState(() => _rebind = s);
+      if (s.hasRunning) {
+        _rebindWasRunning = true;
+        _rebindTimer?.cancel();
+        _rebindTimer = Timer(const Duration(seconds: 2), _pollRebind);
+      } else {
+        _rebindTimer?.cancel();
+        if (_rebindWasRunning) {
+          // 有一轮刚结束：静默刷一遍绑定数。
+          _rebindWasRunning = false;
+          unawaited(_load(silent: true));
+        }
+      }
+    } on ApiException {
+      // 状态轮询失败不打扰主列表。
+    }
+  }
+
+  @override
+  void dispose() {
+    _rebindTimer?.cancel();
+    super.dispose();
+  }
 
   @override
   void initState() {
     super.initState();
     _load();
+    unawaited(_pollRebind());
   }
 
   @override
   void didUpdateWidget(covariant VocabularySection oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (!identical(oldWidget.client, widget.client)) _load();
+    if (!identical(oldWidget.client, widget.client)) {
+      _load();
+      unawaited(_pollRebind());
+    }
   }
 
   /// 拉候选集。
@@ -968,11 +1064,12 @@ class _VocabularySectionState extends ConsumerState<VocabularySection> {
     }
     try {
       final items = await _api.vocabulary();
-      // 全局模板只是给对话框做默认值，取不到不影响词表主体。
+      // 全局模板 / 全局阈值只是给对话框做默认值，取不到不影响词表主体。
       try {
         final tagging = await SystemApi(widget.client).taggingSettings();
         final current = tagging.promptTemplate.trim();
         if (current.isNotEmpty) _globalTemplate = current;
+        _globalMinScore = tagging.minScore;
       } on ApiException {
         // 忽略：保留系统内置默认值。
       }
@@ -998,10 +1095,13 @@ class _VocabularySectionState extends ConsumerState<VocabularySection> {
   /// 新建候选：和编辑用同一个对话框，一开始就能填编码文本 / 提示模板，
   /// 不用「先加进去、再点开改」两步走。
   Future<void> _add() async {
-    final created = await showDialog<_VocabularyEdit>(
+    final created = await showDialog<VocabularyEditResult>(
       context: context,
-      builder: (context) =>
-          _VocabularyEditDialog(globalTemplate: _globalTemplate),
+      builder: (context) => VocabularyEditDialog(
+        client: widget.client,
+        globalTemplate: _globalTemplate,
+        globalMinScore: _globalMinScore,
+      ),
     );
     if (created == null || !mounted) return;
     setState(() => _busy = true);
@@ -1010,6 +1110,7 @@ class _VocabularySectionState extends ConsumerState<VocabularySection> {
         created.tag,
         promptTemplate: created.promptTemplate,
         embeddingText: created.embeddingText,
+        minScore: created.minScore,
       );
       if (!mounted) return;
       setState(() => _busy = false);
@@ -1045,31 +1146,47 @@ class _VocabularySectionState extends ConsumerState<VocabularySection> {
   static VocabularyItem _copy(VocabularyItem item, bool enabled) =>
       item.copyWith(enabled: enabled);
 
-  /// 编辑一条候选：展示名 / 编码文本 / 提示模板。
+  /// 编辑一条候选：展示名 / 编码文本 / 提示模板 / 阈值 / 继承开关。
   ///
   /// 展示名改的是「图片上显示什么」，编码文本改的是「拿什么文字去跟图片比对」。
   /// 两者分开才能做到「同一个展示名接纳多种说法」（黑丝 ← 黑色的丝袜 / 透视黑袜）。
   Future<void> _editItem(VocabularyItem item) async {
-    final edited = await showDialog<_VocabularyEdit>(
+    final edited = await showDialog<VocabularyEditResult>(
       context: context,
-      builder: (context) =>
-          _VocabularyEditDialog(item: item, globalTemplate: _globalTemplate),
+      builder: (context) => VocabularyEditDialog(
+        client: widget.client,
+        item: item,
+        globalTemplate: _globalTemplate,
+        globalMinScore: _globalMinScore,
+      ),
     );
     if (edited == null || !mounted) return;
     setState(() => _busy = true);
     try {
-      await _api.updateVocabulary(
+      // v1.74.1：编码文本 / 模板 / 阈值改动后后端只重算这一个标签
+      //（tag_job=rebind），不再需要客户端排全量任务。
+      // v1.74.11：inherit_* = 行级置 NULL、恢复继承全局，与对应值互斥。
+      final tagJob = await _api.updateVocabulary(
         item.id,
         tag: edited.tag,
         // 传空串 = 清除别名、回退展示名（后端 v1.66 约定）。
         embeddingText: edited.embeddingText,
-        promptTemplate: edited.promptTemplate,
+        promptTemplate: edited.inheritPromptTemplate
+            ? null
+            : edited.promptTemplate,
+        minScore: edited.minScore,
+        inheritMinScore: edited.inheritMinScore ? true : null,
+        inheritPromptTemplate: edited.inheritPromptTemplate ? true : null,
       );
       if (!mounted) return;
       setState(() => _busy = false);
       _bump();
-      // 编码文本 / 模板改动后的向量重建与绑定重算由后端负责，客户端只保存。
-      _snack('已保存「${edited.tag}」');
+      if (tagJob.isNotEmpty) {
+        _snack('已保存「${edited.tag}」，后台正在按新参数重算该标签');
+        unawaited(_pollRebind());
+      } else {
+        _snack('已保存「${edited.tag}」');
+      }
     } on ApiException catch (e) {
       if (!mounted) return;
       setState(() => _busy = false);
@@ -1126,14 +1243,7 @@ class _VocabularySectionState extends ConsumerState<VocabularySection> {
   );
 
   void _snack(String text, {bool error = false}) {
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(
-        SnackBar(
-          content: Text(text),
-          backgroundColor: error ? AppColors.danger : null,
-        ),
-      );
+    showCapsuleToast(context, text, error: error);
   }
 
   @override
@@ -1173,6 +1283,9 @@ class _VocabularySectionState extends ConsumerState<VocabularySection> {
       title: '标签候选集',
       description: '$description\n共 ${_items.length} 个标签。',
       children: [
+        if (_rebind != null &&
+            (_rebind!.hasRunning || _rebind!.last.isNotEmpty))
+          _RebindBanner(status: _rebind!),
         // 新增走弹窗：展示名 / 编码文本 / 提示模板一次填完。
         SizedBox(
           width: double.infinity,
@@ -1210,6 +1323,14 @@ class _VocabularySectionState extends ConsumerState<VocabularySection> {
                     const SizedBox(width: 8),
                     _VocabBadge(text: '编码：${item.embeddingText.trim()}'),
                   ],
+                  if (item.minScore != null) ...[
+                    const SizedBox(width: 8),
+                    _VocabBadge(text: '阈值 ${item.minScore!.toStringAsFixed(3)}'),
+                  ],
+                  if (item.rebinding) ...[
+                    const SizedBox(width: 8),
+                    _VocabBadge(text: '重绑中…', color: AppColors.pink),
+                  ],
                 ],
               ),
               subtitle: Column(
@@ -1219,6 +1340,8 @@ class _VocabularySectionState extends ConsumerState<VocabularySection> {
                   Text(
                     [
                       item.enabled ? '启用' : '停用',
+                      if (item.memberCount > 0)
+                        '绑定 ${item.memberCount} 张（自动 ${item.autoCount}）',
                       if (item.embedded) '已生成向量' else '向量待生成',
                     ].join(' · '),
                     maxLines: 1,
@@ -1278,60 +1401,195 @@ class _VocabularySectionState extends ConsumerState<VocabularySection> {
 
 /// 候选标签行里的小徽章（用来并排显示展示名与编码文本）。
 class _VocabBadge extends StatelessWidget {
-  const _VocabBadge({required this.text});
+  const _VocabBadge({required this.text, this.color});
 
   final String text;
 
+  /// 缺省 = 主题紫；重绑中等状态用 pink。
+  final Color? color;
+
   @override
   Widget build(BuildContext context) {
+    final c = color ?? AppColors.accent;
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
       decoration: BoxDecoration(
-        color: AppColors.accentSoft,
+        color: c.withValues(alpha: 0.12),
         borderRadius: BorderRadius.circular(999),
       ),
       child: Text(
         text,
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
-        style: const TextStyle(fontSize: 11, color: AppColors.accent),
+        style: TextStyle(fontSize: 11, color: c),
       ),
     );
   }
 }
 
+/// 单标签重绑进度条幅：running 显示已进行时长，空闲时显示最近一次结局。
+class _RebindBanner extends StatelessWidget {
+  const _RebindBanner({required this.status});
+
+  final TagRebindStatus status;
+
+  static String _fmtMs(int ms) =>
+      ms < 1000 ? '${ms}ms' : '${(ms / 1000).toStringAsFixed(1)}s';
+
+  @override
+  Widget build(BuildContext context) {
+    final running = status.running;
+    final last = status.last.isEmpty ? null : status.last.first;
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: AppColors.surface,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(
+          color: running.isNotEmpty
+              ? AppColors.accent.withValues(alpha: 0.5)
+              : AppColors.outline,
+        ),
+      ),
+      child: running.isNotEmpty
+          ? Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                for (final r in running)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 2),
+                    child: Row(
+                      children: [
+                        const SizedBox(
+                          width: 13,
+                          height: 13,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            '正在重算「${r.tag.isEmpty ? '#${r.vocabId}' : r.tag}」'
+                            ' · 已进行 ${_fmtMs(r.elapsedMs)}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 12.5,
+                              color: AppColors.textSecondary,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+              ],
+            )
+          : last == null
+          ? const SizedBox.shrink()
+          : Row(
+              children: [
+                Icon(
+                  switch (last.status) {
+                    'succeeded' => LucideIcons.checkCircle2,
+                    'cancelled' => LucideIcons.info,
+                    _ => LucideIcons.alertCircle,
+                  },
+                  size: 15,
+                  color: switch (last.status) {
+                    'succeeded' => AppColors.accent,
+                    'cancelled' => AppColors.textTertiary,
+                    _ => AppColors.danger,
+                  },
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    switch (last.status) {
+                      'succeeded' =>
+                        '「${last.tag}」重绑完成：解绑 ${last.removed} → '
+                            '绑定 ${last.bound}（${_fmtMs(last.elapsedMs)}）',
+                      'cancelled' =>
+                        '「${last.tag}」上一轮重绑被新改动取消',
+                      _ =>
+                        '「${last.tag}」重绑失败：${last.error ?? '未知原因'}',
+                    },
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      color: AppColors.textSecondary,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+    );
+  }
+}
+
 /// 编辑候选标签的提交值。
-class _VocabularyEdit {
-  const _VocabularyEdit({
+class VocabularyEditResult {
+  const VocabularyEditResult({
     required this.tag,
     required this.embeddingText,
     required this.promptTemplate,
+    this.minScore,
+    this.inheritMinScore = false,
+    this.inheritPromptTemplate = false,
   });
 
   final String tag;
 
   /// 空串 = 清除别名，编码时回退展示名。
   final String embeddingText;
+
+  /// 空串 = 取当前全局模板写快照；[inheritPromptTemplate] 为 true 时忽略本字段。
   final String promptTemplate;
+
+  /// 该标签自己的相似度下限；null = 不改。
+  final double? minScore;
+
+  /// true = 恢复继承全局阈值（行级置 NULL，v1.74.11），与 [minScore] 互斥。
+  final bool inheritMinScore;
+
+  /// true = 恢复继承全局模板（v1.74.11），与 [promptTemplate] 互斥。
+  final bool inheritPromptTemplate;
 }
 
-/// 新建 / 编辑候选标签：展示名 / 编码文本 / 提示模板。
+/// 新建 / 编辑候选标签：展示名 / 编码文本 / 提示模板 / 相似度下限。
 ///
 /// [item] 为空就是新建 —— 两个流程字段完全一样，共用一套 UI，
 /// 免得「新增只能填名字、编码文本得加完再点开改」。
-class _VocabularyEditDialog extends StatefulWidget {
-  const _VocabularyEditDialog({this.item, required this.globalTemplate});
+///
+/// 编辑模式下带阈值试算（v1.74.14，只读）：拖完滑杆约 1 秒后调
+/// threshold-preview，显示预计绑定数 / 分数分布直方图 / 分位数快设。
+/// [client] 只用于试算，保存仍由调用方发 PATCH。
+class VocabularyEditDialog extends StatefulWidget {
+  const VocabularyEditDialog({
+    super.key,
+    this.item,
+    required this.client,
+    required this.globalTemplate,
+    required this.globalMinScore,
+  });
 
   final VocabularyItem? item;
+  final ApiClient client;
 
-  /// 当前全局模板：新建 / 没自定义过时预填它，提交时与它相同的值仍按「跟随全局」送空。
+  /// 当前全局模板：新建 / 没自定义过时预填它，提交时与它相同的值仍送空串
+  ///（v1.74.1：空串 = 后端取当前全局值写入本行快照，之后改全局不再追溯）。
   final String globalTemplate;
 
+  /// 当前全局相似度下限：滑杆初始值与「没单独设过」的判断基准。
+  final double globalMinScore;
+
   @override
-  State<_VocabularyEditDialog> createState() => _VocabularyEditDialogState();
+  State<VocabularyEditDialog> createState() => _VocabularyEditDialogState();
 }
 
-class _VocabularyEditDialogState extends State<_VocabularyEditDialog> {
+class _VocabularyEditDialogState extends State<VocabularyEditDialog> {
+  late final LibraryApi _api = LibraryApi(widget.client);
   late final TextEditingController _tag = TextEditingController(
     text: widget.item?.tag ?? '',
   );
@@ -1340,17 +1598,74 @@ class _VocabularyEditDialogState extends State<_VocabularyEditDialog> {
   );
   late final TextEditingController _prompt = TextEditingController(
     // 没自定义过模板就预填当前全局模板：看得见默认值，也能就地改；
-    // 提交时值没变仍按「跟随全局」送空串。
+    // 提交时值没变仍送空串（= 按当前全局值写快照）。
     text: (widget.item?.promptTemplate ?? '').trim().isEmpty
         ? widget.globalTemplate
         : widget.item!.promptTemplate,
   );
+
+  /// 该标签自己的相似度下限；初始取行级快照，没有就跟随全局当前值。
+  late double _minScore = widget.item?.minScore ?? widget.globalMinScore;
+
+  /// 恢复继承全局（编辑模式才有）：初始 = 该行当前是否本来就继承。
+  late bool _inheritMinScore = widget.item?.minScore == null;
+  late bool _inheritTemplate =
+      (widget.item?.promptTemplate ?? '').trim().isEmpty;
+
+  // ---------------- 阈值试算（v1.74.14） ----------------
+
+  TagThresholdPreview? _preview;
+  bool _previewing = false;
+  String? _previewError;
+  Timer? _previewDebounce;
+
+  /// 滑杆停手约 1 秒后才真正发试算（全表扫描数秒级，不能边拖边调）。
+  void _schedulePreview() {
+    if (widget.item == null || _inheritMinScore) return;
+    _previewDebounce?.cancel();
+    _previewDebounce = Timer(const Duration(milliseconds: 900), _runPreview);
+  }
+
+  Future<void> _runPreview() async {
+    final item = widget.item;
+    if (item == null) return;
+    setState(() {
+      _previewing = true;
+      _previewError = null;
+    });
+    try {
+      final p = await _api.thresholdPreview(
+        item.id,
+        minScore: _inheritMinScore ? null : _minScore,
+        inheritMinScore: _inheritMinScore ? true : null,
+      );
+      if (!mounted) return;
+      setState(() {
+        _preview = p;
+        _previewing = false;
+      });
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _previewing = false;
+        _previewError = e.isNetworkIssue ? '服务未连接' : e.message;
+      });
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    // 编辑模式进来就按当前值试算一次：立刻看得见绑定数与分布。
+    if (widget.item != null) _runPreview();
+  }
 
   @override
   void dispose() {
     _tag.dispose();
     _encoding.dispose();
     _prompt.dispose();
+    _previewDebounce?.cancel();
     super.dispose();
   }
 
@@ -1361,7 +1676,7 @@ class _VocabularyEditDialogState extends State<_VocabularyEditDialog> {
     return AlertDialog(
       title: Text(creating ? '新建标签候选' : '编辑标签候选'),
       content: SizedBox(
-        width: 420,
+        width: 440,
         child: SingleChildScrollView(
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -1406,20 +1721,165 @@ class _VocabularyEditDialogState extends State<_VocabularyEditDialog> {
               TextField(
                 onTapOutside: dismissKeyboardOnTapOutside,
                 controller: _prompt,
-                decoration: const InputDecoration(
+                enabled: !_inheritTemplate,
+                decoration: InputDecoration(
                   labelText: '提示模板（可选）',
                   hintText: systemTagPromptTemplate,
-                  helperText: '已填入当前全局模板；不改 = 继续跟随全局，改了就只对这个标签生效',
+                  helperText: _inheritTemplate
+                      ? '继承全局模板（用开关关闭继承后可单独设置）'
+                      : '已填入当前全局模板；提交后即为本标签的快照，之后改全局模板不再影响它',
                   helperMaxLines: 2,
                 ),
               ),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                value: _inheritTemplate,
+                onChanged: (v) => setState(() => _inheritTemplate = v),
+                title: const Text(
+                  '继承全局模板',
+                  style: TextStyle(fontSize: 13),
+                ),
+                subtitle: const Text(
+                  '开启后删除行级模板快照，始终跟随全局模板（改全局即生效）',
+                  style: TextStyle(fontSize: 11.5),
+                ),
+              ),
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  const Expanded(
+                    child: Text(
+                      '相似度下限',
+                      style: TextStyle(
+                        fontSize: 13,
+                        color: AppColors.textSecondary,
+                      ),
+                    ),
+                  ),
+                  Text(
+                    _inheritMinScore
+                        ? '继承全局 ${widget.globalMinScore.toStringAsFixed(3)}'
+                        : _minScore.toStringAsFixed(3),
+                    style: const TextStyle(
+                      fontSize: 13,
+                      fontFamily: 'monospace',
+                      color: AppColors.textPrimary,
+                    ),
+                  ),
+                ],
+              ),
+              Row(
+                children: [
+                  ScoreNudgeButton(
+                    icon: LucideIcons.minus,
+                    tooltip: '减小 ${kMinScoreStep.toStringAsFixed(3)}',
+                    onPressed: !_inheritMinScore && _minScore > 0
+                        ? () {
+                            setState(
+                              () => _minScore = _roundScore(
+                                (_minScore - kMinScoreStep)
+                                    .clamp(0.0, 1.0)
+                                    .toDouble(),
+                              ),
+                            );
+                            _schedulePreview();
+                          }
+                        : null,
+                  ),
+                  Expanded(
+                    child: Slider(
+                      // 平方曲线：低区间（0–0.25，本模型的有效匹配范围）占滑杆前半程，
+                      // 精度 0.001；避免线性滑杆一格 0.05 一拉就过头。
+                      value: minScoreValueToSlider(_minScore),
+                      min: 0,
+                      max: 1,
+                      label: _minScore.toStringAsFixed(3),
+                      onChanged: _inheritMinScore
+                          ? null
+                          : (t) {
+                              setState(() {
+                                _minScore = _roundScore(
+                                  minScoreSliderToValue(t),
+                                );
+                              });
+                              _schedulePreview();
+                            },
+                    ),
+                  ),
+                  ScoreNudgeButton(
+                    icon: LucideIcons.plus,
+                    tooltip: '增大 ${kMinScoreStep.toStringAsFixed(3)}',
+                    onPressed: !_inheritMinScore && _minScore < 1
+                        ? () {
+                            setState(
+                              () => _minScore = _roundScore(
+                                (_minScore + kMinScoreStep)
+                                    .clamp(0.0, 1.0)
+                                    .toDouble(),
+                              ),
+                            );
+                            _schedulePreview();
+                          }
+                        : null,
+                  ),
+                ],
+              ),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                value: _inheritMinScore,
+                onChanged: (v) {
+                  setState(() {
+                    _inheritMinScore = v;
+                    if (!v && widget.item?.minScore != null) {
+                      _minScore = widget.item!.minScore!;
+                    }
+                  });
+                  _schedulePreview();
+                },
+                title: const Text(
+                  '继承全局阈值',
+                  style: TextStyle(fontSize: 13),
+                ),
+                subtitle: Text(
+                  '开启后删除行级阈值，始终跟随全局 min_score'
+                  '（当前 ${widget.globalMinScore.toStringAsFixed(3)}）',
+                  style: const TextStyle(fontSize: 11.5),
+                ),
+              ),
+              Text(
+                '低于该值的图片不会被打上这个标签，调高更严格、调低更宽松；'
+                'SigLIP 分数分布可能很窄，改动前看下面的试算。',
+                style: const TextStyle(
+                  fontSize: 11.5,
+                  height: 1.5,
+                  color: AppColors.textTertiary,
+                ),
+              ),
+              // ---- 阈值试算（编辑模式） ----
+              if (!creating) ...[
+                const SizedBox(height: 12),
+                _ThresholdPreviewBlock(
+                  preview: _preview,
+                  loading: _previewing,
+                  error: _previewError,
+                  onPickQuantile: (score) {
+                    setState(() {
+                      _inheritMinScore = false;
+                      _minScore = _roundScore(score);
+                    });
+                    _schedulePreview();
+                  },
+                ),
+              ],
               const SizedBox(height: 12),
               Text(
                 creating
                     ? '编码文本决定「拿什么文字去和图片比对」；想用多种说法命中'
                           '同一个展示名时才需要单独填它。'
-                    : '改展示名会同步改写图片上的该标签；改编码文本只重算文本向量，'
-                          '新文本要重新打标才会带来新的命中。',
+                    : '改展示名会同步改写图片上的该标签；改编码文本 / 模板 / 阈值后端'
+                          '只重算这一个标签的全库绑定，不再排队全量重打。',
                 style: const TextStyle(
                   fontSize: 11.5,
                   height: 1.5,
@@ -1439,15 +1899,29 @@ class _VocabularyEditDialogState extends State<_VocabularyEditDialog> {
           onPressed: tag.isEmpty
               ? null
               : () => Navigator.of(context).pop(
-                  _VocabularyEdit(
+                  VocabularyEditResult(
                     tag: tag,
                     embeddingText: _encoding.text.trim(),
-                    // 与全局模板相同 = 没改过，仍按「跟随全局」送空串，
-                    // 以后改全局时会跟着变。
-                    promptTemplate:
-                        _prompt.text.trim() == widget.globalTemplate.trim()
+                    // 与全局模板相同 = 没改过，送空串；v1.74.1 起后端取当前
+                    // 全局值写入本行快照，之后改全局默认不再影响该候选。
+                    promptTemplate: _inheritTemplate
+                        ? ''
+                        : _prompt.text.trim() == widget.globalTemplate.trim()
                         ? ''
                         : _prompt.text.trim(),
+                    inheritPromptTemplate:
+                        _inheritTemplate &&
+                        (widget.item?.promptTemplate ?? '').trim().isNotEmpty,
+                    // 没动过滑杆就不提交（新建 = 跟随全局；编辑 = 保持原值）。
+                    minScore:
+                        !_inheritMinScore &&
+                            _minScore !=
+                                (widget.item?.minScore ??
+                                    widget.globalMinScore)
+                        ? _minScore
+                        : null,
+                    inheritMinScore:
+                        _inheritMinScore && widget.item?.minScore != null,
                   ),
                 ),
           child: Text(creating ? '新建' : '保存'),
@@ -1455,6 +1929,205 @@ class _VocabularyEditDialogState extends State<_VocabularyEditDialog> {
       ],
     );
   }
+}
+
+/// 阈值试算结果块：预计绑定数 + 分数直方图 + 分位数快设。
+class _ThresholdPreviewBlock extends StatelessWidget {
+  const _ThresholdPreviewBlock({
+    required this.preview,
+    required this.loading,
+    required this.error,
+    required this.onPickQuantile,
+  });
+
+  final TagThresholdPreview? preview;
+  final bool loading;
+  final String? error;
+  final ValueChanged<double> onPickQuantile;
+
+  @override
+  Widget build(BuildContext context) {
+    if (loading && preview == null) {
+      return const Row(
+        children: [
+          SizedBox(
+            width: 14,
+            height: 14,
+            child: CircularProgressIndicator(strokeWidth: 2),
+          ),
+          SizedBox(width: 8),
+          Text(
+            '试算中（全表扫描，约几秒）…',
+            style: TextStyle(fontSize: 12, color: AppColors.textTertiary),
+          ),
+        ],
+      );
+    }
+    final message = error;
+    if (message != null) {
+      return Text(
+        '试算失败：$message',
+        style: const TextStyle(fontSize: 12, color: AppColors.danger),
+      );
+    }
+    final p = preview;
+    if (p == null) return const SizedBox.shrink();
+
+    final deltaColor = p.delta > 0
+        ? AppColors.accent
+        : p.delta < 0
+        ? AppColors.pink
+        : AppColors.textTertiary;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (loading)
+          const Padding(
+            padding: EdgeInsets.only(bottom: 6),
+            child: Row(
+              children: [
+                SizedBox(
+                  width: 12,
+                  height: 12,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+                SizedBox(width: 8),
+                Text(
+                  '重新试算中…',
+                  style: TextStyle(fontSize: 11.5, color: AppColors.textTertiary),
+                ),
+              ],
+            ),
+          ),
+        Wrap(
+          spacing: 10,
+          runSpacing: 4,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            Text(
+              '预计绑定 ${p.wouldBind} 张',
+              style: const TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w600,
+                color: AppColors.accent,
+              ),
+            ),
+            Text(
+              '当前 ${p.currentBound} 张',
+              style: const TextStyle(
+                fontSize: 12.5,
+                fontFamily: 'monospace',
+                color: AppColors.textSecondary,
+              ),
+            ),
+            Text(
+              p.delta == 0 ? '（不变）' : '（${p.delta > 0 ? '+' : ''}${p.delta}）',
+              style: TextStyle(
+                fontSize: 12.5,
+                fontFamily: 'monospace',
+                color: deltaColor,
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 4),
+        Text(
+          '全库分数 ${p.observedMin.toStringAsFixed(3)}–${p.observedMax.toStringAsFixed(3)}'
+          ' · 参与 ${p.totalImages} 张图',
+          style: const TextStyle(
+            fontSize: 11.5,
+            color: AppColors.textTertiary,
+          ),
+        ),
+        const SizedBox(height: 6),
+        _ScoreHistogram(buckets: p.histogram, minScore: p.minScore),
+        const SizedBox(height: 6),
+        Wrap(
+          spacing: 6,
+          runSpacing: 4,
+          children: [
+            for (final q in p.quantiles)
+              ActionChip(
+                visualDensity: VisualDensity.compact,
+                label: Text(
+                  'P${q.percent} ${q.score.toStringAsFixed(3)}',
+                  style: const TextStyle(fontSize: 11),
+                ),
+                tooltip: '只留前 ${100 - q.percent}%，把阈值设为 ${q.score.toStringAsFixed(3)}',
+                onPressed: () => onPickQuantile(q.score),
+              ),
+          ],
+        ),
+        const Text(
+          '点击分位数直接套用对应阈值；直方图竖线为当前阈值，左侧为会绑定的部分。',
+          style: TextStyle(fontSize: 11, color: AppColors.textTertiary),
+        ),
+      ],
+    );
+  }
+}
+
+/// 阈值分布直方图（0–0.5，桶宽 0.01）：粉红竖线为当前阈值。
+class _ScoreHistogram extends StatelessWidget {
+  const _ScoreHistogram({required this.buckets, required this.minScore});
+
+  final List<TagScoreBucket> buckets;
+  final double minScore;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      height: 64,
+      width: double.infinity,
+      child: CustomPaint(
+        painter: _ScoreHistogramPainter(buckets: buckets, minScore: minScore),
+      ),
+    );
+  }
+}
+
+class _ScoreHistogramPainter extends CustomPainter {
+  _ScoreHistogramPainter({required this.buckets, required this.minScore});
+
+  final List<TagScoreBucket> buckets;
+  final double minScore;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (buckets.isEmpty) return;
+    var maxCount = 0;
+    for (final b in buckets) {
+      if (b.count > maxCount) maxCount = b.count;
+    }
+    if (maxCount == 0) return;
+    final n = buckets.length;
+    final barW = size.width / n;
+    final below = Paint()
+      ..color = AppColors.accent.withValues(alpha: 0.85);
+    final above = Paint()..color = AppColors.accent.withValues(alpha: 0.22);
+    for (var i = 0; i < n; i++) {
+      final b = buckets[i];
+      if (b.count == 0) continue;
+      final h = (b.count / maxCount) * (size.height - 6);
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+          Rect.fromLTWH(i * barW, size.height - h, barW * 0.8, h),
+          const Radius.circular(1.5),
+        ),
+        // 桶整体低于阈值 = 会被绑定的部分，用实色；其余弱化。
+        b.to <= minScore + 1e-9 ? below : above,
+      );
+    }
+    final x = (minScore / 0.5).clamp(0.0, 1.0).toDouble() * size.width;
+    final line = Paint()
+      ..color = AppColors.pink
+      ..strokeWidth = 1.5;
+    canvas.drawLine(Offset(x, 0), Offset(x, size.height), line);
+  }
+
+  @override
+  bool shouldRepaint(_ScoreHistogramPainter oldDelegate) =>
+      oldDelegate.minScore != minScore || !identical(oldDelegate.buckets, buckets);
 }
 
 // ---------------------------------------------------------------- 缩略图缓存
@@ -1529,22 +2202,18 @@ class _ThumbCacheSectionState extends State<ThumbCacheSection> {
       ),
     );
     if (ok != true || !mounted) return;
-    final messenger = ScaffoldMessenger.of(context);
     setState(() => _busy = true);
     try {
       await _api.clearThumbCache();
       if (!mounted) return;
       setState(() => _busy = false);
       await _load();
-      messenger
-        ..hideCurrentSnackBar()
-        ..showSnackBar(const SnackBar(content: Text('缩略图缓存已清空')));
+      if (!mounted) return;
+      showCapsuleToast(context, '缩略图缓存已清空');
     } on ApiException catch (e) {
       if (!mounted) return;
       setState(() => _busy = false);
-      messenger
-        ..hideCurrentSnackBar()
-        ..showSnackBar(SnackBar(content: Text('清空失败：${e.message}')));
+      showCapsuleToast(context, '清空失败：${e.message}', error: true);
     }
   }
 

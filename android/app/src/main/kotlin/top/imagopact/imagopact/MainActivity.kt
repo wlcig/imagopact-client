@@ -1,7 +1,12 @@
 package top.imagopact.imagopact
 
+import android.app.WallpaperManager
 import android.content.Context
+import android.graphics.BitmapFactory
 import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -82,6 +87,77 @@ class MainActivity : FlutterActivity() {
                 else -> result.notImplemented()
             }
         }
+
+        // 壁纸侧的原生通道：详情页「设为桌面壁纸」。
+        //
+        // 图片字节由 Dart 侧下载好再传进来（签名 URL 只有 Dart 知道怎么归一），
+        // 这里只负责解码 + 交给 WallpaperManager。解码几十 MB 的原图很慢，
+        // 必须离开主线程；而 MethodChannel 的 result 只能在主线程回调。
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "imagopact/wallpaper",
+        ).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "setWallpaper" -> {
+                    val bytes = call.argument<ByteArray>("bytes")
+                    if (bytes == null || bytes.isEmpty()) {
+                        result.error("invalid_arg", "图片数据为空", null)
+                        return@setMethodCallHandler
+                    }
+                    val target = call.argument<String>("target") ?: "home"
+                    val main = Handler(Looper.getMainLooper())
+                    Thread {
+                        try {
+                            val bitmap = decodeWallpaper(bytes)
+                                ?: throw IllegalStateException("无法解码这张图片")
+                            val manager = WallpaperManager.getInstance(applicationContext)
+                            val which = when (target) {
+                                "lock" -> WallpaperManager.FLAG_LOCK
+                                "both" -> WallpaperManager.FLAG_LOCK or WallpaperManager.FLAG_SYSTEM
+                                else -> WallpaperManager.FLAG_SYSTEM
+                            }
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                                manager.setBitmap(bitmap, null, true, which)
+                            } else {
+                                // API 24 以下只有「设桌面」这一个入口。
+                                manager.setBitmap(bitmap)
+                            }
+                            bitmap.recycle()
+                            main.post { result.success(true) }
+                        } catch (e: Throwable) {
+                            main.post {
+                                result.error(
+                                    "wallpaper_failed",
+                                    e.message ?: "设置壁纸失败",
+                                    null,
+                                )
+                            }
+                        }
+                    }.start()
+                }
+                else -> result.notImplemented()
+            }
+        }
+    }
+
+    /**
+     * 把原图字节解码成壁纸用的位图。
+     *
+     * 手机相机原图动辄 24MP，直接全尺寸解码要 96MB 起步，低端机必 OOM；
+     * 而壁纸按屏幕高度裁切，长边超过屏幕两倍的部分只会被丢进垃圾桶。
+     * 所以先只读尺寸算 `inSampleSize`，再按需解码。
+     */
+    private fun decodeWallpaper(bytes: ByteArray): android.graphics.Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        val metrics = resources.displayMetrics
+        val maxSide = maxOf(metrics.widthPixels, metrics.heightPixels) * 2
+        var sample = 1
+        while (maxSide > 0 && maxOf(bounds.outWidth, bounds.outHeight) / sample > maxSide) {
+            sample *= 2
+        }
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
     }
 
     override fun onDestroy() {

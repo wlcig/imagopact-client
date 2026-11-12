@@ -37,7 +37,7 @@ class _MergeFolderGroupsPageState extends ConsumerState<MergeFolderGroupsPage> {
   MergeFolderPage? _page;
   bool _loading = true;
   String? _error;
-  int _offset = 0;
+  int _pageNo = 1;
 
   /// pHash 汉明距离阈值（后端默认 2）。放宽到 4 以上时同场景连拍会互相
   /// 「看起来很重复」，因此默认保守。
@@ -45,6 +45,9 @@ class _MergeFolderGroupsPageState extends ConsumerState<MergeFolderGroupsPage> {
 
   /// 覆盖率下限（后端默认 0.6）。
   double _minCoverage = 0.6;
+
+  /// 是否把「一侧被另一侧包含」也作为一组（v1.74.6，默认关）。
+  bool _includeContainment = false;
 
   /// 两目录最少配对数（后端默认 3）。
   static const int _minShared = 3;
@@ -67,8 +70,9 @@ class _MergeFolderGroupsPageState extends ConsumerState<MergeFolderGroupsPage> {
             threshold: _threshold,
             minShared: _minShared,
             minCoverage: _minCoverage,
+            includeContainment: _includeContainment,
             limit: _pageSize,
-            offset: _offset,
+            page: _pageNo,
           );
       if (!mounted) return;
       setState(() {
@@ -88,6 +92,11 @@ class _MergeFolderGroupsPageState extends ConsumerState<MergeFolderGroupsPage> {
         _loading = false;
       });
     }
+  }
+
+  Future<void> _goToPage(int target) async {
+    setState(() => _pageNo = target < 1 ? 1 : target);
+    await _load();
   }
 
   @override
@@ -156,8 +165,7 @@ class _MergeFolderGroupsPageState extends ConsumerState<MergeFolderGroupsPage> {
                       onMerge: () => _openPlan(group),
                     ),
                   if (page.total > _pageSize) _pager(page),
-                ],
-              ],
+                ],              ],
             );
           },
         ),
@@ -239,32 +247,20 @@ class _MergeFolderGroupsPageState extends ConsumerState<MergeFolderGroupsPage> {
   }
 
   Widget _pager(MergeFolderPage page) {
-    final hasPrev = _offset > 0;
-    final hasNext = page.hasMore;
-    final pages = page.total > 0 ? (page.total / _pageSize).ceil() : null;
+    final pages =
+        page.totalPages > 0 ? page.totalPages : (page.total / _pageSize).ceil();
     return Column(
       children: [
         PagerBar(
-          page: _offset ~/ _pageSize + 1,
+          page: page.page > 0 ? page.page : _pageNo,
           pageCount: pages,
           total: page.total > 0 ? page.total : null,
           pageSize: _pageSize,
           loading: _loading,
           dense: true,
-          onPrev: hasPrev
-              ? () {
-                  setState(
-                    () => _offset = (_offset - _pageSize).clamp(0, 1 << 30),
-                  );
-                  _load();
-                }
-              : null,
-          onNext: hasNext
-              ? () {
-                  setState(() => _offset += _pageSize);
-                  _load();
-                }
-              : null,
+          onJump: _goToPage,
+          onPrev: _pageNo > 1 ? () => _goToPage(_pageNo - 1) : null,
+          onNext: page.hasMore ? () => _goToPage(_pageNo + 1) : null,
         ),
         const SizedBox(height: 4),
         Text(
@@ -310,8 +306,12 @@ class _MergeFolderGroupsPageState extends ConsumerState<MergeFolderGroupsPage> {
                   max: 12,
                   divisions: 12,
                   label: '$_threshold',
-                  onChanged: (value) =>
-                      setState(() => _threshold = value.round()),
+                  onChanged: (value) {
+                    setState(() {
+                      _threshold = value.round();
+                      _pageNo = 1;
+                    });
+                  },
                   onChangeEnd: (_) => _load(),
                 ),
               ),
@@ -341,8 +341,40 @@ class _MergeFolderGroupsPageState extends ConsumerState<MergeFolderGroupsPage> {
                   max: 1,
                   divisions: 18,
                   label: '${(_minCoverage * 100).round()}%',
-                  onChanged: (value) => setState(() => _minCoverage = value),
+                  onChanged: (value) {
+                    setState(() {
+                      _minCoverage = value;
+                      _pageNo = 1;
+                    });
+                  },
                   onChangeEnd: (_) => _load(),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Row(
+            children: [
+              Switch(
+                value: _includeContainment,
+                onChanged: (value) {
+                  setState(() {
+                    _includeContainment = value;
+                    _pageNo = 1;
+                  });
+                  _load();
+                },
+              ),
+              const SizedBox(width: 6),
+              const Expanded(
+                child: Text(
+                  '包含「包含关系」组（一侧被另一侧包含；'
+                  '这类组只能合并被包含的那几张，不会整组并成一份）',
+                  style: TextStyle(
+                    fontSize: 11,
+                    height: 1.5,
+                    color: AppColors.textTertiary,
+                  ),
                 ),
               ),
             ],
@@ -389,6 +421,10 @@ class _FolderGroupCard extends StatelessWidget {
               ),
               const SizedBox(width: 8),
               _badge('${group.sets.length} 个目录', AppColors.accent),
+              if (group.isContainment) ...[
+                const SizedBox(width: 6),
+                _badge('包含关系', AppColors.pink),
+              ],
               const SizedBox(width: 6),
               _badge(
                 '覆盖 ${(group.coverage * 100).round()}%',
@@ -466,7 +502,9 @@ class _FolderGroupCard extends StatelessWidget {
                 padding: const EdgeInsets.only(bottom: 3),
                 child: Text(
                   '${_basename(pair.a)} ↔ ${_basename(pair.b)}：'
-                  '配对 ${pair.shared} 张 · 覆盖 '
+                  '${pair.kind == 'containment'
+                      ? '包含（大侧 ${_basename(pair.superset)}）'
+                      : '配对'} ${pair.shared} 张 · 覆盖 '
                   '${(pair.coverageA * 100).round()}% / ${(pair.coverageB * 100).round()}%',
                   style: const TextStyle(
                     fontSize: 11,
@@ -491,7 +529,8 @@ class _FolderGroupCard extends StatelessWidget {
             child: FilledButton.icon(
               onPressed: onMerge,
               icon: const Icon(LucideIcons.folderSync, size: 16),
-              label: const Text('合并预览'),
+              // containment 组合并只会带走被包含的那几张，标签上说明白。
+              label: Text(group.isContainment ? '预览（合并被包含部分）' : '合并预览'),
             ),
           ),
         ],

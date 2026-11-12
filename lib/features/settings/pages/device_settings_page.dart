@@ -5,6 +5,7 @@ import 'package:lucide_icons_flutter/lucide_icons.dart';
 
 import '../../../core/providers.dart';
 import '../../../core/theme.dart';
+import '../../../widgets/capsule_toast.dart';
 import '../settings_common.dart';
 
 /// 设备信息：出图滑动窗口按设备隔离，展示并复制设备标识。
@@ -58,11 +59,7 @@ class DeviceSettingsPage extends ConsumerWidget {
                               ClipboardData(text: deviceId),
                             );
                             if (!context.mounted) return;
-                            ScaffoldMessenger.of(context)
-                              ..hideCurrentSnackBar()
-                              ..showSnackBar(
-                                const SnackBar(content: Text('设备标识已复制')),
-                              );
+                            showCapsuleToast(context, '设备标识已复制');
                           },
                   ),
                 ],

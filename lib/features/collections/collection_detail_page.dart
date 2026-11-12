@@ -14,6 +14,7 @@ import '../../core/providers.dart';
 import '../../core/theme.dart';
 import '../../models/collection.dart';
 import '../../models/image_brief.dart';
+import '../../widgets/capsule_toast.dart';
 import '../../widgets/grid_thumb.dart';
 import '../../widgets/id_thumb.dart';
 import '../../widgets/pager_bar.dart';
@@ -204,7 +205,7 @@ class _CollectionDetailPageState extends ConsumerState<CollectionDetailPage> {
       _scrollToMembers();
     } on ApiException catch (e) {
       if (!mounted) return;
-      _snack(_errorText(e));
+      _snack(_errorText(e), error: true);
     }
   }
 
@@ -229,7 +230,7 @@ class _CollectionDetailPageState extends ConsumerState<CollectionDetailPage> {
     } on ApiException catch (e) {
       if (!mounted) return;
       setState(() => _pageLoading = false);
-      _snack(_errorText(e));
+      _snack(_errorText(e), error: true);
     }
   }
 
@@ -261,10 +262,8 @@ class _CollectionDetailPageState extends ConsumerState<CollectionDetailPage> {
 
   // ---------------- 操作 ----------------
 
-  void _snack(String message) {
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(content: Text(message)));
+  void _snack(String message, {bool error = false}) {
+    showCapsuleToast(context, message, error: error);
   }
 
   String _errorText(ApiException e) => e.isNetworkIssue ? '服务未连接' : e.message;
@@ -296,7 +295,7 @@ class _CollectionDetailPageState extends ConsumerState<CollectionDetailPage> {
       setState(() => _detail = detail);
     } on ApiException catch (e) {
       if (!mounted) return;
-      _snack(_errorText(e));
+      _snack(_errorText(e), error: true);
     }
   }
 
@@ -309,7 +308,7 @@ class _CollectionDetailPageState extends ConsumerState<CollectionDetailPage> {
       await _reloadMembers();
     } on ApiException catch (e) {
       if (!mounted) return;
-      _snack(_errorText(e));
+      _snack(_errorText(e), error: true);
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -332,7 +331,7 @@ class _CollectionDetailPageState extends ConsumerState<CollectionDetailPage> {
       if (value != null) ids.add(value);
     }
     if (ids.isEmpty) {
-      _snack('没有解析到有效的图片 id');
+      _snack('没有解析到有效的图片 id', error: true);
       return;
     }
     try {
@@ -343,7 +342,7 @@ class _CollectionDetailPageState extends ConsumerState<CollectionDetailPage> {
       await _reloadMembers(goLast: true);
     } on ApiException catch (e) {
       if (!mounted) return;
-      _snack(_errorText(e));
+      _snack(_errorText(e), error: true);
     }
   }
 
@@ -379,7 +378,7 @@ class _CollectionDetailPageState extends ConsumerState<CollectionDetailPage> {
       await _reloadMembers();
     } on ApiException catch (e) {
       if (!mounted) return;
-      _snack(_errorText(e));
+      _snack(_errorText(e), error: true);
     }
   }
 
@@ -391,7 +390,7 @@ class _CollectionDetailPageState extends ConsumerState<CollectionDetailPage> {
       await _reloadMembers();
     } on ApiException catch (e) {
       if (!mounted) return;
-      _snack(_errorText(e));
+      _snack(_errorText(e), error: true);
     }
   }
 
@@ -796,6 +795,8 @@ class _CollectionDetailPageState extends ConsumerState<CollectionDetailPage> {
       loading: _pageLoading,
       onPrev: atFirst ? null : () => _goToPage(_page - 1),
       onNext: atLast ? null : () => _goToPage(_page + 1),
+      // 成员 id 全在内存里，任意页都能直接取，跳页是纯客户端行为。
+      onJump: pages > 1 ? _goToPage : null,
     );
   }
 

@@ -57,16 +57,17 @@ void main() {
         }
         // 中文标签会被 percent-encode，path 是编码后的形态。
         if (Uri.decodeComponent(path) == '/api/tags/海景/images') {
-          // 70 张、每页 60：第一页满页、第二页只剩 10 张，用来验证 offset 翻页。
-          final offset =
-              int.tryParse(request.url.queryParameters['offset'] ?? '0') ?? 0;
+          // 70 张、每页 60：第一页满页、第二页只剩 10 张，用来验证页码翻页。
+          final page =
+              int.tryParse(request.url.queryParameters['page'] ?? '1') ?? 1;
           final all = [for (var i = 1; i <= 70; i++) i];
           return _json({
             'data': {
-              'ids': all.skip(offset).take(60).toList(),
+              'ids': all.skip((page - 1) * 60).take(60).toList(),
               'total': 70,
-              'limit': 60,
-              'offset': offset,
+              'page': page,
+              'page_size': 60,
+              'total_pages': 2,
               'tag': '海景',
             },
           });
@@ -271,7 +272,7 @@ void main() {
     expect(jsonDecode(posted.body)['prompt_template'], '');
   });
 
-  testWidgets('点标签进图片：offset 分页，能看到全部 70 张（不是截断的 60）', (tester) async {
+  testWidgets('点标签进图片：页码分页，能看到全部 70 张（不是截断的 60）', (tester) async {
     await pump(tester, client());
 
     await tester.tap(find.text('海景'));
@@ -284,7 +285,7 @@ void main() {
           Uri.decodeComponent(request.url.path) == '/api/tags/海景/images',
     );
     expect(first.url.queryParameters['limit'], '60');
-    expect(first.url.queryParameters['offset'], '0');
+    expect(first.url.queryParameters['page'], '1');
     expect(
       tester
           .widget<OutlinedButton>(
@@ -297,7 +298,7 @@ void main() {
       isNull,
     );
 
-    // 下一页：offset=60，只剩 10 张，下一页按钮置灰。
+    // 下一页：page=2，只剩 10 张，下一页按钮置灰。
     await tester.tap(find.text('下一页'));
     await tester.pumpAndSettle();
 
@@ -305,9 +306,9 @@ void main() {
       (request) =>
           Uri.decodeComponent(request.url.path) == '/api/tags/海景/images',
     );
-    expect(second.url.queryParameters['offset'], '60');
+    expect(second.url.queryParameters['page'], '2');
     expect(find.text('61–70 / 共 70 张'), findsOneWidget);
-    // 第二页第一张（#61）已经在网格里，说明 offset 真的翻过去了。
+    // 第二页第一张（#61）已经在网格里，说明页码真的翻过去了。
     expect(find.textContaining('#61'), findsOneWidget);
     expect(
       tester
@@ -321,13 +322,13 @@ void main() {
       isNull,
     );
 
-    // 回上一页：offset 归零，且不会把 70 张当成「只有 60 张」。
+    // 回上一页：页码归 1，且不会把 70 张当成「只有 60 张」。
     await tester.tap(find.text('上一页'));
     await tester.pumpAndSettle();
     expect(find.text('1–60 / 共 70 张'), findsOneWidget);
   });
 
-  testWidgets('页码胶囊只做展示，不再触发跳转（等后端翻页接口）', (tester) async {
+  testWidgets('点页码胶囊跳到第 2 页（page 参数直达）', (tester) async {
     await pump(tester, client());
 
     await tester.tap(find.text('海景'));
@@ -336,7 +337,15 @@ void main() {
 
     await tester.tap(find.textContaining('第 1 页 / 共 2 页'));
     await tester.pumpAndSettle();
-    expect(find.text('跳转到指定页'), findsNothing);
+    expect(find.text('跳转到指定页'), findsOneWidget);
+
+    await tester.enterText(find.byType(TextField), '2');
+    await tester.tap(find.text('跳转'));
+    await tester.pumpAndSettle();
+
+    // 跳页 = page 2：第 61 张进网格，胶囊变成最后一页。
+    expect(find.text('第 2 页 / 共 2 页 · 最后一页'), findsOneWidget);
+    expect(find.textContaining('#61'), findsOneWidget);
   });
 }
 

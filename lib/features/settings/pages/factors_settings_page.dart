@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
+import '../../../widgets/capsule_toast.dart';
 import '../../../core/api_client.dart';
 import '../../../core/providers.dart';
 import '../../../core/system_api.dart';
@@ -95,15 +96,11 @@ class _FactorsSettingsPageState extends ConsumerState<FactorsSettingsPage> {
         _savedWindow = _windowSize;
         _updatedAt = DateTime.now();
       });
-      ScaffoldMessenger.of(context)
-        ..hideCurrentSnackBar()
-        ..showSnackBar(const SnackBar(content: Text('推荐参数已保存，下一张出图即按新权重计算')));
+      showCapsuleToast(context, '推荐参数已保存，下一张出图即按新权重计算');
     } on ApiException catch (e) {
       if (!mounted) return;
       setState(() => _saving = false);
-      ScaffoldMessenger.of(context)
-        ..hideCurrentSnackBar()
-        ..showSnackBar(SnackBar(content: Text('保存失败：${e.message}')));
+      showCapsuleToast(context, '保存失败：${e.message}', error: true);
     }
   }
 

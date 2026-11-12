@@ -75,6 +75,14 @@ class MediaDiskCache {
   /// 命中后刷新 mtime 的最小间隔。
   static const int kTouchIntervalMs = 60 * 60 * 1000;
 
+  /// 磁盘缓存键：`<baseUrl>|<cacheKey>`（形如
+  /// `https://192.168.2.8:8443|file:123`）。
+  ///
+  /// 统一在这里拼，是因为除了 [SignedMediaImage] 取图，详情页「设为壁纸」
+  /// 也要拿**同一张原图**的字节。两边各拼一份字符串，早晚会有一边改了拼法，
+  /// 结果就是"明明看过这张图，设壁纸却又重下一遍"。
+  static String keyFor(String baseUrl, String cacheKey) => '$baseUrl|$cacheKey';
+
   final Directory dir;
   final DateTime Function() _now;
 
@@ -109,7 +117,10 @@ class MediaDiskCache {
   Future<void> _doInit() async {
     try {
       if (!await dir.exists()) await dir.create(recursive: true);
-      await for (final entity in dir.list(recursive: true, followLinks: false)) {
+      await for (final entity in dir.list(
+        recursive: true,
+        followLinks: false,
+      )) {
         if (entity is! File) continue;
         final name = entity.path;
         if (name.endsWith('.tmp')) {
@@ -285,9 +296,7 @@ class MediaDiskCache {
 
   Future<void> _touch(File file, int nowMs) async {
     try {
-      await file.setLastModified(
-        DateTime.fromMillisecondsSinceEpoch(nowMs),
-      );
+      await file.setLastModified(DateTime.fromMillisecondsSinceEpoch(nowMs));
     } on FileSystemException {
       // 不支持改时间戳：LRU 精度下降，不影响正确性。
     }

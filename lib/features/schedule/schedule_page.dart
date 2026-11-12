@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../core/keyboard.dart';
 import '../../core/layout.dart';
 import '../../core/schedule.dart';
+import '../../widgets/capsule_toast.dart';
 import '../../core/theme.dart';
 
 import 'package:lucide_icons_flutter/lucide_icons.dart';
@@ -154,14 +155,7 @@ class _SchedulePageState extends State<SchedulePage> {
   }
 
   void _snack(String text, {bool error = false}) {
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(
-        SnackBar(
-          content: Text(text),
-          backgroundColor: error ? AppColors.danger : null,
-        ),
-      );
+    showCapsuleToast(context, text, error: error);
   }
 
   @override

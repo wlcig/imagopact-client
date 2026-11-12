@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../../core/api_client.dart';
+import '../../../widgets/capsule_toast.dart';
 import '../../../core/keyboard.dart';
 import '../../../core/library_api.dart';
 import '../../../core/theme.dart';
@@ -126,14 +127,7 @@ class _AddToCollectionDialogState extends State<_AddToCollectionDialog> {
   }
 
   void _snack(String text, {bool error = false}) {
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(
-        SnackBar(
-          content: Text(text),
-          backgroundColor: error ? AppColors.danger : null,
-        ),
-      );
+    showCapsuleToast(context, text, error: error);
   }
 
   @override

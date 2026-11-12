@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../core/api_client.dart';
+import '../../widgets/capsule_toast.dart';
 import '../../core/gallery_api.dart';
 import '../../core/library_api.dart';
 import '../../core/theme.dart';
@@ -198,14 +199,7 @@ class _ImageTagsPanelState extends State<ImageTagsPanel> {
   }
 
   void _snack(String text, {bool error = false}) {
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(
-        SnackBar(
-          content: Text(text),
-          backgroundColor: error ? AppColors.danger : null,
-        ),
-      );
+    showCapsuleToast(context, text, error: error);
   }
 
   @override

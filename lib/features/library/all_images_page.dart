@@ -12,6 +12,7 @@ import '../../core/theme.dart';
 import '../../core/thumb_size.dart';
 import '../../models/filter_condition.dart';
 import '../../models/image_brief.dart';
+import '../../widgets/capsule_toast.dart';
 import '../../widgets/loader_cat.dart';
 import '../../widgets/pager_bar.dart';
 import '../detail/image_detail_page.dart';
@@ -120,6 +121,9 @@ class _AllImagesPageState extends ConsumerState<AllImagesPage> {
       final page = await _api.images(
         limit: _pageSize,
         cursor: cursor,
+        // 跳页落到没有缓存游标的位置：直接按页码问后端（v1.73.3），
+        // 与 cursor 互斥。顺序翻页仍走游标（后端提示深页码是全表扫描）。
+        page: cursor == null && _pageIndex > 0 ? _pageIndex + 1 : null,
         sort: _sort,
         include: _include,
       );
@@ -170,6 +174,22 @@ class _AllImagesPageState extends ConsumerState<AllImagesPage> {
     await _load();
   }
 
+  /// 页码直达：目标页已有缓存游标就复用；中间没走过的页游标为空，
+  /// [_load] 会改用 page 参数向后端要。
+  Future<void> _jumpToPage(int target) async {
+    if (_loading) return;
+    final idx = target - 1;
+    if (idx < 0 || idx == _pageIndex) return;
+    setState(() {
+      while (_cursors.length <= idx) {
+        _cursors.add(null);
+      }
+      _pageIndex = idx;
+      _failure = null;
+    });
+    await _load();
+  }
+
   void _reload() {
     _loadedFor = null;
     _load(reset: true);
@@ -204,14 +224,12 @@ class _AllImagesPageState extends ConsumerState<AllImagesPage> {
       await ref.read(feedbackProvider.notifier).toggleLike(brief.id);
     } on ApiException catch (e) {
       if (!mounted) return;
-      _snack('操作失败：${e.message}');
+      _snack('操作失败：${e.message}', error: true);
     }
   }
 
-  void _snack(String text) {
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(content: Text(text)));
+  void _snack(String text, {bool error = false}) {
+    showCapsuleToast(context, text, error: error);
   }
 
   @override
@@ -440,6 +458,7 @@ class _AllImagesPageState extends ConsumerState<AllImagesPage> {
           loading: _loading,
           onPrev: _hasPrev ? () => _turnPage(false) : null,
           onNext: _hasNext ? () => _turnPage(true) : null,
+          onJump: pages != null && pages > 1 ? _jumpToPage : null,
         ),
         const SizedBox(height: 8),
         Text(

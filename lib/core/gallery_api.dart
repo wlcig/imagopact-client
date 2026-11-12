@@ -22,6 +22,9 @@ class HybridSearchResult {
     this.cursor,
     this.total = 0,
     this.degraded = false,
+    this.page = 0,
+    this.pageSize = 0,
+    this.totalPages = 0,
   });
 
   final List<int> ids;
@@ -30,6 +33,11 @@ class HybridSearchResult {
 
   /// 向量覆盖率不足时后端回退纯路径搜索。
   final bool degraded;
+
+  /// v1.74.10 起响应附带（混合请求本身仍走 cursor 翻页）；没有时为 0。
+  final int page;
+  final int pageSize;
+  final int totalPages;
 
   factory HybridSearchResult.fromJson(Map<String, dynamic> json) =>
       HybridSearchResult(
@@ -40,6 +48,9 @@ class HybridSearchResult {
         cursor: json['cursor'] as String?,
         total: (json['total'] as num?)?.toInt() ?? 0,
         degraded: json['degraded'] as bool? ?? false,
+        page: (json['page'] as num?)?.toInt() ?? 0,
+        pageSize: (json['page_size'] as num?)?.toInt() ?? 0,
+        totalPages: (json['total_pages'] as num?)?.toInt() ?? 0,
       );
 }
 
@@ -89,15 +100,23 @@ class FolderSearchPage {
     required this.folders,
     required this.cursor,
     required this.total,
+    this.page = 0,
+    this.pageSize = 0,
+    this.totalPages = 0,
   });
 
   final List<FolderHit> folders;
 
-  /// 下一页 offset；null = 末页。
+  /// 下一页游标；null = 末页。
   final String? cursor;
 
   /// 去重后的**目录层级**总数（不是图片总数，也不是命中子目录数）。
   final int total;
+
+  /// 当前页码（从 1 起）与分页尺寸 / 总页数（v1.74.3）。
+  final int page;
+  final int pageSize;
+  final int totalPages;
 
   factory FolderSearchPage.fromJson(Map<String, dynamic> json) =>
       FolderSearchPage(
@@ -107,6 +126,9 @@ class FolderSearchPage {
         ],
         cursor: json['cursor'] == null ? null : '${json['cursor']}',
         total: (json['total'] as num?)?.toInt() ?? 0,
+        page: (json['page'] as num?)?.toInt() ?? 0,
+        pageSize: (json['page_size'] as num?)?.toInt() ?? 0,
+        totalPages: (json['total_pages'] as num?)?.toInt() ?? 0,
       );
 }
 
@@ -264,6 +286,7 @@ class GalleryApi {
   Future<SuggestionPage> searchByImageId(
     int imageId, {
     int limit = 48,
+    int? page,
     String? cursor,
   }) async {
     final data = await client.postData(
@@ -271,6 +294,7 @@ class GalleryApi {
       body: {
         'image_id': imageId,
         'limit': limit,
+        'page': ?page,
         if (cursor != null && cursor.isNotEmpty) 'cursor': cursor,
       },
       overrideTimeout: modelTimeout,
@@ -283,6 +307,7 @@ class GalleryApi {
     List<int> bytes,
     String filename, {
     int limit = 48,
+    int? page,
     String? cursor,
     FilterCondition? include,
   }) async {
@@ -293,6 +318,7 @@ class GalleryApi {
       uploadTimeout: uploadTimeout,
       fields: {
         'limit': '$limit',
+        if (page != null) 'page': '$page',
         if (cursor != null && cursor.isNotEmpty) 'cursor': cursor,
         if (include != null && !include.isEmpty)
           'include': jsonEncode(include.toJson()),
@@ -311,9 +337,13 @@ class GalleryApi {
   };
 
   /// 全量图片列表：与出图解耦的顺序浏览，`sort` 默认 `id_desc`。
+  ///
+  /// v1.73.3 起支持 [page] 页码跳页（与 [cursor] 互斥）；后端提示深页码
+  /// 会退化成全表扫描（8.6 万图实测 60–90ms），顺序浏览仍走 cursor。
   Future<SuggestionPage> images({
     int limit = 60,
     String? cursor,
+    int? page,
     String sort = 'id_desc',
     FilterCondition? include,
     FilterCondition? exclude,
@@ -324,6 +354,7 @@ class GalleryApi {
         'limit': limit,
         'sort': sort,
         if (cursor != null && cursor.isNotEmpty) 'cursor': cursor,
+        'page': ?page,
         if (include != null && !include.isEmpty) 'include': include.toJson(),
         if (exclude != null && !exclude.isEmpty) 'exclude': exclude.toJson(),
       },
@@ -336,9 +367,12 @@ class GalleryApi {
   /// 路径模糊搜索（pg_trgm，文件名 / 路径片段）。
   ///
   /// `mode=images`（默认）：逐 token **OR** 召回，命中越多排序越前。
+  /// 分页两入口：[cursor]（顺序翻页）/ [page]（页码跳页，v1.74.3），
+  /// 互斥下推；响应附带 `page` / `page_size` / `total_pages`。
   Future<SuggestionPage> searchPath(
     String query, {
     int limit = 48,
+    int? page,
     String? cursor,
     FilterCondition? include,
   }) async {
@@ -348,6 +382,7 @@ class GalleryApi {
         'q': query,
         'limit': limit,
         'mode': 'images',
+        'page': ?page,
         if (cursor != null && cursor.isNotEmpty) 'cursor': cursor,
         if (include != null && !include.isEmpty) 'include': include.toJson(),
       },
@@ -363,6 +398,7 @@ class GalleryApi {
   Future<FolderSearchPage> searchFolders(
     String query, {
     int limit = 50,
+    int? page,
     String? cursor,
   }) async {
     final data = await client.getData(
@@ -371,6 +407,7 @@ class GalleryApi {
         'q': query,
         'limit': limit,
         'mode': 'folders',
+        'page': ?page,
         if (cursor != null && cursor.isNotEmpty) 'cursor': cursor,
       },
     );
@@ -378,9 +415,13 @@ class GalleryApi {
   }
 
   /// 语义搜索（自然语言描述）。
+  ///
+  /// v1.74.10 起支持 [page] 页码跳页（与 [cursor] 互斥），响应附带
+  /// `page / page_size / total_pages`。
   Future<SuggestionPage> searchSemantic(
     String query, {
     int limit = 48,
+    int? page,
     String? cursor,
   }) async {
     final data = await client.postData(
@@ -388,6 +429,7 @@ class GalleryApi {
       body: {
         'query': query,
         'limit': limit,
+        'page': ?page,
         if (cursor != null && cursor.isNotEmpty) 'cursor': cursor,
       },
       overrideTimeout: modelTimeout,
