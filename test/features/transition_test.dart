@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:imagopact/core/app_settings.dart';
 import 'package:imagopact/features/browse/widgets/transitioned_page.dart';

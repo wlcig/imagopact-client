@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// 亮色主题配色：淡粉 + 淡紫。深色只保留在「看图底」——照片按 cover 铺满整屏，
 /// 底scrim 只在加载/失败时露出来，用浅色会在出图瞬间闪白。

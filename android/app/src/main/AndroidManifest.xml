@@ -65,12 +65,18 @@
             android:name="flutterEmbedding"
             android:value="2" />
         <!-- 关闭 Impeller，回退到 Skia/GLES。
-             实测（MI Pad 4 / Adreno 512 / 面板 89Hz，transition 期间单帧光栅耗时）：
-               Impeller(Vulkan)：11–30 ms（全屏两图过渡，稳定掉帧到 33–44fps）
-               Skia(GLES)      ： 2–7.9 ms（同样的界面与图片，稳定 89fps）
-             这台机器的 Vulkan 驱动是 2019 年的，Impeller 在 Adreno 5xx 上明显吃亏。
-             注意：Flutter 已在提示该 opt-out 未来会移除；升级 Flutter 后若这条失效，
-             需要重新比较两套后端，或另找 Impeller 侧的优化（见 .workbuddy/memory）。 -->
+             2026-11-12 在 Flutter 3.50.0 上复测（MI PAD 4 / Adreno 512 /
+             面板 89Hz → 帧预算 11.2ms）。测法：profile 包带
+             构建期开关 frameStats=true，同一套「预热 6 次翻页 → 清空日志 →
+             正式 6 次翻页」脚本，读 adb logcat 的 FRAME raster：
+               Skia(GLES)        ：339 帧，p50 3.0 / p90 5.4 ms，>11.2ms 占 8.3%
+               Impeller(OpenGLES)：324 帧，p50 4.1 / p90 17.7 ms，>11.2ms 占 33.3%
+             3.50 已不再对这台机器初始化 Vulkan（日志为
+             "Using the Impeller rendering backend (OpenGLES)"），相比 2026-10-18
+             的 Impeller(Vulkan) 11–30ms 已大幅改善，但 p90 仍差约 3 倍、
+             掉帧率差 4 倍（且 Impeller 这轮缓存更暖），故保留 opt-out。
+             注意：该 opt-out 已被官方标记弃用（运行时打 Action Required 日志），
+             未来版本移除后必须重新评估，或改走 Impeller 侧优化。 -->
         <meta-data
             android:name="io.flutter.embedding.android.EnableImpeller"
             android:value="false" />

@@ -53,6 +53,9 @@ dependencies:
   lucide_icons_flutter: ^4.0.0
   # 取图期间的占位动画（assets/lottie/loader_cat.lottie，dotLottie 格式）。
   lottie: ^3.4.0
+  # 设计库已拆为独立包（Flutter 3.47 起 opt-in / 3.50 起框架内置版本弃用）。
+  # 采用 3.50 配套的设计层版本；独立包可脱离 SDK 发布周期单独周更。
+  material_ui: ^1.11.0
 dev_dependencies:
   flutter_test:
     sdk: flutter
