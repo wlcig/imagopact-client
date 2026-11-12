@@ -81,8 +81,11 @@ void main() {
       (inner as SignedMediaImage).ref.uri.toString(),
       contains('/api/images/7/thumb'),
     );
-    // 1200 逻辑像素 × dpr 1 → 夹到 1200，不会去解码 1600 档原尺寸。
+    // 3.50：width 直接传逻辑像素，物理尺寸由框架在 obtainKey 里按
+    // ImageConfiguration.devicePixelRatio 换算，预取与显示走同一口径。
+    // 测试环境 dpr 1，所以逻辑宽度与解码宽度都是 1200，不会解码 1600 档原尺寸。
     expect(resize.width, 1200);
+    expect(resize.useLogicalSize, isTrue);
   });
 
   testWidgets('PhotoStage 对动图确实请求 /file（大图层）', (tester) async {

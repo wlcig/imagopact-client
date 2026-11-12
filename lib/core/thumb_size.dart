@@ -31,9 +31,11 @@ int browseThumbSize(BuildContext context, BrowseThumbLevel level) =>
 ///    只看 [MediaRef.cacheKey]（与签名 URL 的 exp/sig 无关，URL 轮换不失效
 ///    缓存），`ResizeImage` 会额外带上解码尺寸——两边必须走同一个
 ///    构造参数，否则预取下来的图和显示时要的图在缓存里是两份，等于没预取。
-/// 2. 用 [ResizeImage] 把**解码尺寸**卡在屏幕物理宽度。后端 `size` 是长边像素，
+/// 2. 用 [ResizeImage] 把**解码尺寸**卡在屏幕宽度。后端 `size` 是长边像素，
 ///    比屏幕窄的屏拿 1600 档就是白解码；`allowUpscaling: false` 保证小档位
-///    不会被放大解码（省流档不会反而更吃内存）。
+///    不会被放大解码（省流档不会反而更吃内存）。3.50 起宽度按**逻辑像素**传，
+///    换算交给 `useLogicalSize`：预取与显示都由框架的
+///    [ImageConfiguration] 提供同一份 devicePixelRatio，不用调用方各自乘一次。
 ///
 /// 解码内存是 O(宽×高×4B)：1600×1600 就是 10MB，一张 5000 宽的原图
 /// 直接 80MB——这类图两三张就能把默认 100MB 的 imageCache 打满，
@@ -47,10 +49,19 @@ ImageProvider browseThumbImage({
   final provider = SignedMediaImage(client: client, ref: ref, onExpired: onExpired);
   final media = MediaQuery.maybeOf(context);
   if (media == null) return provider;
-  final px = (media.size.width * media.devicePixelRatio).round();
+  final logicalWidth = media.size.width;
   // 屏幕尺寸还没测出来（首帧 / 测试环境）时不做限制，避免传出 0 宽的解码请求。
-  if (px <= 0) return provider;
-  return ResizeImage(provider, width: px, allowUpscaling: false);
+  if (logicalWidth <= 0) return provider;
+  // Flutter 3.50：width 按逻辑像素解释，框架在 obtainKey 时乘
+  // ImageConfiguration.devicePixelRatio 得到物理像素。缓存键用的是换算后的
+  // 物理尺寸，所以和旧的手工乘法同一个键（最多差 1px 的取整），预取仍然命中；
+  // 但换算只由框架做一次，MediaQuery 改动时不会出现两边各读一份 dpr 的漂移。
+  return ResizeImage(
+    provider,
+    width: logicalWidth.round(),
+    allowUpscaling: false,
+    useLogicalSize: true,
+  );
 }
 
 /// 浏览页**整屏展示**用的 provider：静图走缩略图，动图走原图。
@@ -101,6 +112,10 @@ const int kOriginalDecodeCap = 2560;
 ///
 /// 量化成固定档而不是直接用 `round()`：沉浸模式收放、窗口宽度差几个像素
 /// 这类布局抖动，否则会生成新的缓存键，把同一张图解码成好几份。
+///
+/// 这里**不用** 3.50 的 `useLogicalSize`：量化档位本身是物理像素，交给框架
+/// 按 dpr 换算会让档位跟着设备漂移，反而产生更多缓存键；这里要的正是
+/// 「先算物理宽度、再夹到固定档」这个次序。
 int gridDecodeWidth(double logicalWidth, double devicePixelRatio) {
   if (!logicalWidth.isFinite || logicalWidth <= 0) return 0;
   if (!devicePixelRatio.isFinite || devicePixelRatio <= 0) return 0;

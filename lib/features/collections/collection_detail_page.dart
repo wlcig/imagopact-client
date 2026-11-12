@@ -738,9 +738,26 @@ class _CollectionDetailPageState extends ConsumerState<CollectionDetailPage> {
               scrollDirection: Axis.horizontal,
               itemCount: _exclusions.length,
               separatorBuilder: (_, _) => const SizedBox(width: 10),
+              // Flutter 3.50：separated 也支持 itemExtentBuilder。卡片固定 130、
+              // 间隔固定 10，改用 SliverVariedExtentList 后不必为离屏子项做布局。
+              // index 是「item + separator」交错下标（偶数是 item，奇数是间隔）。
+              itemExtentBuilder: (index, _) {
+                if (index >= _exclusions.length * 2 - 1) return null;
+                return index.isEven ? 130.0 : 10.0;
+              },
+              // 3.50 新增：返回的是**item** 下标（不含间隔，框架内部会乘 2）。
+              // 撤销排除后列表重排，按 id 复用原 Element，缩略图不用重新加载。
+              findItemIndexCallback: (key) {
+                if (key is! ValueKey<int>) return null;
+                for (var i = 0; i < _exclusions.length; i++) {
+                  if (_exclusions[i].id == key.value) return i;
+                }
+                return null;
+              },
               itemBuilder: (context, index) {
                 final brief = _exclusions[index];
                 return _ExclusionTile(
+                  key: ValueKey(brief.id),
                   brief: brief,
                   client: _client,
                   onExpired: () => _refreshThumbRef(brief.id),
@@ -1094,6 +1111,7 @@ class _MemberTile extends StatelessWidget {
 
 class _ExclusionTile extends StatelessWidget {
   const _ExclusionTile({
+    super.key,
     required this.brief,
     required this.client,
     required this.onUndo,

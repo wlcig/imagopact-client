@@ -661,7 +661,8 @@ class _CollectionsPageState extends ConsumerState<CollectionsPage> {
       onRefresh: _load,
       color: AppColors.accent,
       child: CustomScrollView(
-        physics: const AlwaysScrollableScrollPhysics(),
+        // 3.50 起 ScrollPhysics 提供统一工厂入口，行为与旧构造函数一致。
+        physics: const ScrollPhysics.alwaysScrollable(),
         keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
         slivers: [
           SliverPadding(

@@ -87,10 +87,15 @@ class _BrowsePageState extends ConsumerState<BrowsePage>
   ///
   /// 实现上**不要**用「换 PageView 的 physics 类型」来锁页（曾经就是
   /// `_pinned ? NeverScrollableScrollPhysics() : null`）：`Scrollable._shouldUpdatePosition()`
-  /// 只比较 physics 的 runtimeType 链，类型一变就销毁 ScrollPosition 重建一个，
+  /// 先比 physics 的 runtimeType，类型一变就销毁 ScrollPosition 重建一个，
   /// PageView 的子项跟着重新挂载，`PhotoStage._sharpReady` 与高清图的 `_shown`
   /// 归零 → 画面瞬间退回「底图 + 40% 黑蒙版」（实测亮度正好掉到 0.60 倍）
   /// 再 220ms 淡入，观感就是 pin / 取消 pin 时黑一下。现在改用 IgnorePointer 摘手势。
+  ///
+  /// Flutter 3.50 新增的 `ScrollPhysics.shouldUpdate` **不能**解除这个约束：
+  /// Scrollable 仍先判 runtimeType；同类型实例返回 true 走的是 `_updatePosition()`
+  /// 重建 position，并非就地替换 physics；返回 false 则 position 继续持有旧实例，
+  /// 新参数根本不生效。别再沿这条思路改。
   bool _pinned = false;
 
   /// 锁定全屏：界面不再响应点按唤出，只在右侧留一个锁图标可解。
@@ -796,7 +801,8 @@ class _BrowsePageState extends ConsumerState<BrowsePage>
               // `PhotoStage._sharpReady` 与高清图的 `_shown` 归零 → 画面瞬间退回
               // 「底图 + 40% 黑蒙版」（实测亮度正好掉到 0.60 倍）再 220ms 淡入，
               // 观感就是 pin / 取消 pin 时黑一下。改用 IgnorePointer 摘手势，
-              // 树结构不变、图片层一帧都不重画。
+              // 树结构不变、图片层一帧都不重画。3.50 的 `shouldUpdate`
+              // 也不改变结论（见 _pinned 字段注释里的源码核实）。
               IgnorePointer(
                 ignoring: _pinned,
                 child: PageView.builder(

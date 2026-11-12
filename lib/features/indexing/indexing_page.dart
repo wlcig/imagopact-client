@@ -650,7 +650,8 @@ class _IndexingPageState extends ConsumerState<IndexingPage>
       onRefresh: _refreshAll,
       color: AppColors.accent,
       child: ListView(
-        physics: const AlwaysScrollableScrollPhysics(),
+        // 3.50 起 ScrollPhysics 提供统一工厂入口，行为与旧构造函数一致。
+        physics: const ScrollPhysics.alwaysScrollable(),
         padding: const EdgeInsets.fromLTRB(20, 12, 20, 40),
         children: [
           _overviewCard(status, _jobs),

@@ -489,6 +489,12 @@ class _OriginalViewerState extends State<_OriginalViewer> {
       child: Stack(
         fit: StackFit.expand,
         children: [
+          // 这里**不用** 3.50 的 FadeInImage(fadeInOver) 替掉手写双层：
+          // 它的目标层要等 frameBuilder 收到非 null frame 才变为不透明，
+          // 原图加载失败时 frame 恒为 null，目标层（连同 imageErrorBuilder
+          // 的破图图标）永远透明，用户只会看到垫底缩略图、误以为加载成功。
+          // 保留 frameBuilder + 显式 errorBuilder 的手动口径。
+          //
           // 垫底：与浏览页同一档位、同一个 provider 构造函数，
           // 命中内存缓存时无需任何网络请求。
           if (!_originalReady)
