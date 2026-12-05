@@ -13,6 +13,7 @@ import 'package:imagopact/core/providers.dart';
 import 'package:imagopact/core/theme.dart';
 import 'package:imagopact/core/tls_pin.dart';
 import 'package:imagopact/features/discovery/discovery_page.dart';
+import 'package:imagopact/models/auth.dart';
 
 /// 局域网发现 / 配对页（前端需求 §2.3）。
 ///
@@ -76,6 +77,7 @@ void main() {
     List<DiscoveredInstance> udp = const [],
     int loginStatus = 200,
     bool fromSettings = false,
+    DiscoveryClientFactory? clientFactory,
   }) async {
     calls = [];
     DiscoveryService.debugMdnsOverride = (_) => mdns;
@@ -116,6 +118,10 @@ void main() {
         return json({'error': {'code': 'not_found'}}, 404);
       }),
     );
+    // 需要模拟「本地已有 pin 且握手一致」时，整个替换掉客户端。
+    if (clientFactory != null) {
+      DiscoveryPage.debugClientFactory = clientFactory;
+    }
 
     await tester.pumpWidget(
       ProviderScope(
@@ -332,4 +338,74 @@ void main() {
     await tester.pumpAndSettle();
     expect(platformCalls, contains(SystemUiMode.edgeToEdge));
   });
+
+  /// 复登场景回归：令牌失效后被送回配对页，本地已有 pin 且握手一致，
+  /// 页面把 `_fingerprintConfirmed` 直接置真。此时按钮一旦同时被禁用，
+  /// 用户就永远停在「指纹已确认」——这正是线上卡死的形态。
+  testWidgets('已配对实例（本地 pin 与握手一致）：按钮仍可点，能进输密码', (tester) async {
+    final fingerprint = fakeFingerprint();
+    store = MemorySettingsStore(
+      AppSettings(
+        baseUrl: 'https://192.168.2.11:8443',
+        deviceId: 'dev-pad',
+        spkiPin: fingerprint.hex,
+      ),
+    );
+
+    await pump(
+      tester,
+      mdns: [instance()],
+      clientFactory: (baseUrl, token, {spkiPin = '', onFirstSeenCertificate}) =>
+          _PinnedApiClient(
+            baseUrl: baseUrl,
+            token: token,
+            verdict: TlsVerdict(TrustLevel.pinned, fingerprint),
+          ),
+    );
+
+    await tester.tap(find.text('客厅 NAS'));
+    await tester.pumpAndSettle();
+
+    final next = find.widgetWithText(FilledButton, '继续');
+    expect(next, findsOneWidget);
+    expect(tester.widget<FilledButton>(next).onPressed, isNotNull);
+    expect(find.textContaining('已与本地保存的指纹一致'), findsOneWidget);
+
+    await tester.ensureVisible(next);
+    await tester.pumpAndSettle();
+    await tester.tap(next);
+    await tester.pumpAndSettle();
+    expect(find.text('管理员密码'), findsWidgets);
+  });
+}
+
+/// 已配对实例的假客户端：把握手结论固定成 [TrustLevel.pinned]。
+///
+/// MockClient 不走真实 TLS，`ApiClient.lastTlsVerdict` 恒为 null，
+/// 用默认工厂测不到「本地 pin 与现场一致」这条分支，只能显式造一个结论。
+class _PinnedApiClient extends ApiClient {
+  _PinnedApiClient({
+    required super.baseUrl,
+    required super.token,
+    required this.verdict,
+  }) : super(
+         httpClient: MockClient(
+           (_) async => throw UnimplementedError('该用例不走 HTTP'),
+         ),
+       );
+
+  final TlsVerdict verdict;
+
+  @override
+  TlsVerdict? get lastTlsVerdict => verdict;
+
+  @override
+  Future<DiscoverInfo> discover() async => const DiscoverInfo(
+    instanceId: '756f17e570fb48b1dacf7707070ccbc3',
+    instanceName: '客厅 NAS',
+    apiVersion: '1.74.17',
+    authScheme: 'password',
+    passwordSet: true,
+    tlsPort: 8443,
+  );
 }

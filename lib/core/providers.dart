@@ -18,6 +18,7 @@ import 'gallery_api.dart';
 import 'library_api.dart';
 import 'schedule.dart';
 import 'system_api.dart';
+import 'token_renewal.dart';
 
 /// 本地设置存储：`main()` 里打开 Hive 后 override 进来；测试里 override 成内存实现。
 final settingsStoreProvider = Provider<SettingsStore>(
@@ -108,6 +109,18 @@ class SessionNotifier extends Notifier<SessionState> {
 
 final sessionStateProvider = NotifierProvider<SessionNotifier, SessionState>(
   SessionNotifier.new,
+);
+
+/// 令牌滑动续期（服务端 v1.74.17 `POST /api/auth/renew`）。
+///
+/// 依赖全部懒取：续期可能正好发生在 AutoReconnect 改写 baseUrl 之后，
+/// 必须拿到重建后的 client 与最新设置，不能在这里闭包住旧实例。
+final tokenRenewalProvider = Provider<TokenRenewal>(
+  (ref) => TokenRenewal(
+    client: () => ref.read(apiClientProvider),
+    settings: () => ref.read(appSettingsProvider),
+    save: (next) => ref.read(appSettingsProvider.notifier).save(next),
+  ),
 );
 
 /// 签名 URL 保鲜轮次（前端需求 §2.3）。

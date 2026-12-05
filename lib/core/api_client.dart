@@ -531,6 +531,23 @@ class ApiClient {
     return LoginResult.fromJson((data as Map).cast<String, dynamic>());
   }
 
+  /// 滑动续期当前设备令牌（v1.74.17 `POST /api/auth/renew`，免请求体）。
+  ///
+  /// 服务端把本次 Bearer 凭据的 `expires_at` 延到 `now + TokenTTLDays`，
+  /// **Token 字符串不变、旧凭据不撤销**——所以这里没有「换令牌」的原子性
+  /// 问题，响应丢失最多是白续一次。
+  ///
+  /// 只对**当前有效**的凭据生效，两种失败都由本类自动回流到
+  /// [onAuthFailure]（见 `_unwrap`），调用方不需要自己判：
+  /// - 已过期 → 401 `token_expired`，只能重新登录；
+  /// - 已撤销 → 401 `device_revoked`。
+  Future<RenewResult> renewToken() async {
+    final data = await postData('/api/auth/renew');
+    return RenewResult.fromJson(
+      data is Map ? data.cast<String, dynamic>() : const {},
+    );
+  }
+
   /// 修改密码：成功后服务端撤销**全部**设备令牌，调用方需清理本地凭据。
   Future<void> changePassword({
     required String oldPassword,

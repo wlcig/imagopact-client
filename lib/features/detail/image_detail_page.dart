@@ -9,6 +9,7 @@ import '../../core/_diag.dart';
 import '../../core/api_client.dart';
 import '../../core/app_settings.dart';
 import '../../core/feedback.dart';
+import '../../core/file_paths.dart';
 import '../../core/gallery_api.dart';
 import '../../core/media_disk_cache.dart';
 import '../../core/media_downloads.dart';
@@ -21,6 +22,7 @@ import '../../models/image_detail.dart';
 import '../../widgets/capsule_toast.dart';
 import '../../widgets/signed_media_image.dart';
 import '../browse/widgets/zoom_viewer.dart';
+import '../search/folder_images_page.dart';
 import '../search/search_page.dart';
 import 'image_tags_panel.dart';
 
@@ -144,6 +146,27 @@ class _ImageDetailPageState extends ConsumerState<ImageDetailPage> {
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => SearchPage(initialImageId: detail.id),
+      ),
+    );
+  }
+
+  /// 打开这张图**所在目录**的图片网格（`GET /api/search/folder`）。
+  ///
+  /// 只取父目录，不带文件名：接口要的是目录，且传根目录会被后端 400 拒掉，
+  /// 所以解析不出父目录时直接给一条提示，不跳转。
+  Future<void> _openFolderOf(String filePath) async {
+    if (filePath.isEmpty) {
+      _toast('这张图没有路径信息', severity: CapsuleSeverity.warning);
+      return;
+    }
+    final dir = parentDirectoryOf(filePath);
+    if (dir == null) {
+      _toast('这已经是最顶层目录，没有可展开的同级图片', severity: CapsuleSeverity.warning);
+      return;
+    }
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => FolderImagesPage(path: dir),
       ),
     );
   }
@@ -364,6 +387,7 @@ class _ImageDetailPageState extends ConsumerState<ImageDetailPage> {
       onCopyPath: () {
         _toast(detail.filePath, severity: CapsuleSeverity.info);
       },
+      onOpenFolder: () => _openFolderOf(detail.filePath),
     );
 
     if (wide) {
@@ -593,6 +617,7 @@ class _InfoPanel extends ConsumerWidget {
     required this.onImageSearch,
     required this.onZoom,
     required this.onCopyPath,
+    required this.onOpenFolder,
     this.onSetWallpaper,
     this.settingWallpaper = false,
     this.wallpaperPercent,
@@ -605,6 +630,9 @@ class _InfoPanel extends ConsumerWidget {
   final VoidCallback onImageSearch;
   final VoidCallback onZoom;
   final VoidCallback onCopyPath;
+
+  /// 点「路径」这一行：打开该图所在目录的网格。
+  final VoidCallback onOpenFolder;
 
   /// 设为桌面壁纸；为 null 表示当前平台没有这个能力，按钮整颗不出现。
   final VoidCallback? onSetWallpaper;
@@ -650,7 +678,7 @@ class _InfoPanel extends ConsumerWidget {
                   size: 18,
                   color: AppColors.textTertiary,
                 ),
-                tooltip: '路径',
+                tooltip: '显示完整路径',
               ),
             ],
           ),
@@ -727,7 +755,13 @@ class _InfoPanel extends ConsumerWidget {
           _Kv('宽高比', detail.aspectRatio.toStringAsFixed(2)),
           _Kv('文件大小', detail.fileSizeLabel),
           _Kv('格式', detail.ext.toUpperCase()),
-          _Kv('路径', detail.filePath.isEmpty ? '-' : detail.filePath),
+          _Kv(
+            '路径',
+            detail.filePath.isEmpty ? '-' : detail.filePath,
+            // 只在有路径时开点击：空路径点进去也取不到目录。
+            onTap: detail.filePath.isEmpty ? null : onOpenFolder,
+            actionIcon: LucideIcons.folderOpen,
+          ),
           _Kv(
             '拍摄时间',
             detail.takenAt == null ? '未知' : _formatTime(detail.takenAt!),
@@ -836,39 +870,59 @@ class _SectionTitle extends StatelessWidget {
 }
 
 class _Kv extends StatelessWidget {
-  const _Kv(this.label, this.value);
+  const _Kv(this.label, this.value, {this.onTap, this.actionIcon});
 
   final String label;
   final String value;
 
+  /// 给了就整行可点（用于「路径」跳所在目录）。
+  final VoidCallback? onTap;
+
+  /// 行尾的引导图标，只在 [onTap] 不为空时有意义。
+  final IconData? actionIcon;
+
   @override
   Widget build(BuildContext context) {
+    final clickable = onTap != null;
+    final row = Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        SizedBox(
+          width: 74,
+          child: Text(
+            label,
+            style: const TextStyle(color: AppColors.textTertiary, fontSize: 12),
+          ),
+        ),
+        Expanded(
+          child: Text(
+            value,
+            style: TextStyle(
+              // 可点行用强调色，跟上面那些只读字段区分开。
+              color: clickable ? AppColors.accent : AppColors.textSecondary,
+              fontSize: 12.5,
+              height: 1.35,
+            ),
+          ),
+        ),
+        if (clickable && actionIcon != null) ...[
+          const SizedBox(width: 6),
+          Icon(actionIcon, size: 14, color: AppColors.accent),
+        ],
+      ],
+    );
     return Padding(
       padding: const EdgeInsets.only(bottom: 8),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          SizedBox(
-            width: 74,
-            child: Text(
-              label,
-              style: const TextStyle(
-                color: AppColors.textTertiary,
-                fontSize: 12,
+      child: clickable
+          ? InkWell(
+              onTap: onTap,
+              borderRadius: BorderRadius.circular(6),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 2),
+                child: row,
               ),
-            ),
-          ),
-          Expanded(
-            child: Text(
-              value,
-              style: const TextStyle(
-                color: AppColors.textSecondary,
-                fontSize: 12.5,
-              ),
-            ),
-          ),
-        ],
-      ),
+            )
+          : row,
     );
   }
 }

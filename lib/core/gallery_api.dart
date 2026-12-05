@@ -132,6 +132,58 @@ class FolderSearchPage {
       );
 }
 
+/// 某个目录下的图片列表：`GET /api/search/folder`（后端 v1.74.18 新增）。
+///
+/// 与 [FolderSearchPage] 是配套的两步：先用 `mode=folders` 找到目录，
+/// 再把 `folders[].path` **原样**传进来取该目录的图片 id。
+/// 统计口径与 `folders[].image_count` 一致（[recursive] 默认 true，含子目录）。
+class FolderImagesResult {
+  const FolderImagesResult({
+    required this.ids,
+    required this.cursor,
+    required this.total,
+    required this.path,
+    required this.recursive,
+    this.page = 0,
+    this.pageSize = 0,
+    this.totalPages = 0,
+  });
+
+  /// 该目录下的图片 id（按 [sort] 排序，默认 file_path 升序）。
+  final List<int> ids;
+
+  /// 下一页游标；null = 末页。
+  final String? cursor;
+
+  /// 该目录下的图片总数（受 include / exclude 影响）。
+  final int total;
+
+  /// 归一化后的目录路径（回显：尾斜杠 / 反斜杠 / 重复斜杠已归一）。
+  final String path;
+
+  /// 是否包含子目录（回显）。
+  final bool recursive;
+
+  final int page;
+  final int pageSize;
+  final int totalPages;
+
+  factory FolderImagesResult.fromJson(Map<String, dynamic> json) =>
+      FolderImagesResult(
+        ids: [
+          for (final raw in (json['ids'] as List?) ?? const [])
+            (raw as num).toInt(),
+        ],
+        cursor: json['cursor'] == null ? null : '${json['cursor']}',
+        total: (json['total'] as num?)?.toInt() ?? 0,
+        path: '${json['path'] ?? ''}',
+        recursive: json['recursive'] as bool? ?? true,
+        page: (json['page'] as num?)?.toInt() ?? 0,
+        pageSize: (json['page_size'] as num?)?.toInt() ?? 0,
+        totalPages: (json['total_pages'] as num?)?.toInt() ?? 0,
+      );
+}
+
 /// 图片标签操作结果：是否真的删掉、是否写了抑制记录。
 class ImageTagDeleteResult {
   const ImageTagDeleteResult({this.deleted = false, this.suppressed = false});
@@ -412,6 +464,40 @@ class GalleryApi {
       },
     );
     return FolderSearchPage.fromJson((data as Map).cast<String, dynamic>());
+  }
+
+  /// 目录下的图片 id（文件夹搜索下钻，后端 v1.74.18 新增）。
+  ///
+  /// [path] 必须来自 `searchFolders` 返回的 `folders[].path`（或用户选定的
+  /// 目录绝对路径）；后端会归一化尾斜杠 / 反斜杠 / 重复斜杠，不接受根目录。
+  /// `recursive` 默认 true，与 `folders[].image_count` 的口径一致；传 false
+  /// 只取直接位于该目录的图片。
+  ///
+  /// [page] 与 [cursor] 互斥（同时传后端回 400），与其它分页接口一致。
+  Future<FolderImagesResult> folderImages({
+    required String path,
+    bool? recursive,
+    int limit = 50,
+    int? page,
+    String? cursor,
+    String sort = 'path_asc',
+    FilterCondition? include,
+    FilterCondition? exclude,
+  }) async {
+    final data = await client.getData(
+      '/api/search/folder',
+      query: {
+        'path': path,
+        'recursive': ?recursive,
+        'limit': limit,
+        'page': ?page,
+        if (cursor != null && cursor.isNotEmpty) 'cursor': cursor,
+        'sort': sort,
+        if (include != null && !include.isEmpty) 'include': include.toJson(),
+        if (exclude != null && !exclude.isEmpty) 'exclude': exclude.toJson(),
+      },
+    );
+    return FolderImagesResult.fromJson((data as Map).cast<String, dynamic>());
   }
 
   /// 语义搜索（自然语言描述）。

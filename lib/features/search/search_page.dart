@@ -21,6 +21,7 @@ import '../../widgets/drag_through.dart';
 import '../../widgets/grid_thumb.dart';
 import '../../widgets/pager_bar.dart';
 import '../detail/image_detail_page.dart';
+import 'folder_images_page.dart';
 
 /// 搜索方式：先点卡片选中一种（默认语义），再点「搜索」执行。
 enum SearchMode {
@@ -563,6 +564,18 @@ class _SearchPageState extends ConsumerState<SearchPage> {
     Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => ImageDetailPage(imageId: imageId),
+      ),
+    );
+  }
+
+  /// 打开目录图片网格：`GET /api/search/folder`（后端 v1.74.18 新增）。
+  ///
+  /// 文件夹模式只回目录，点卡片进这里才取该目录下的图片 id。
+  /// 传 `hit.name` 作为标题，避免页面里再解析一次路径。
+  void _openFolder(FolderHit hit) {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => FolderImagesPage(path: hit.path, title: hit.name),
       ),
     );
   }
@@ -1112,9 +1125,9 @@ class _SearchPageState extends ConsumerState<SearchPage> {
       radius: 16,
       child: Row(
         children: [
-          // 左：封面 → 详情。
+          // 左：封面 → 该目录的图片网格（原先是进封面单图详情）。
           InkWell(
-            onTap: cover > 0 ? () => _openDetail(cover) : null,
+            onTap: () => _openFolder(hit),
             child: Padding(
               padding: const EdgeInsets.fromLTRB(12, 10, 0, 10),
               child: ClipRRect(

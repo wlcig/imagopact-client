@@ -2,6 +2,8 @@
 
 私人图库浏览 App（Flutter · Android 平板），通过内网访问 imagopact 后端。
 
+> **编写说明**：本程序由 AI 编写，人工负责需求定义、方案决策与验收。
+
 需求与接口见 `docs/`：总览 `需求文档.md`、后端 `后端需求文档.md`、前端 `前端需求文档.md`。
 `reference/web/index.html` 是后端自带的演示页，本 App 的交互与视觉以其为参考。
 

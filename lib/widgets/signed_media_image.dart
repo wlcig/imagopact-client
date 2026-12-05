@@ -1,10 +1,12 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/painting.dart';
 
+import '../core/_diag.dart';
 import '../core/api_client.dart';
 import '../core/media_disk_cache.dart';
 import '../core/media_downloads.dart';
@@ -124,7 +126,19 @@ class SignedMediaImage extends ImageProvider<SignedMediaImage> {
               key.onExpired != null) {
             // 签名过期：换 URL 重试一次。失败（拿不到新 URL）才把 401 抛出去，
             // 由 errorBuilder 走页面级刷新。
-            await response.drain();
+            //
+            // 临时诊断：401 时读掉响应体拿服务端的 error code
+            // （signature_expired / invalid_signature / device_revoked 三者
+            // 处置完全不同，不看到 code 只能猜）。读完再抛，单订阅流不影响后续。
+            final detail = await response.transform(utf8.decoder).join();
+            final q = current.uri.queryParameters;
+            diag(
+              'media.unauthorized',
+              'path=${current.uri.path} keys=${q.keys.toList()} '
+                  'exp=${q['exp']} now=${DateTime.now().millisecondsSinceEpoch ~/ 1000} '
+                  'did=${q['did']} hasSig=${q['sig'] != null} '
+                  'body=${detail.length > 300 ? detail.substring(0, 300) : detail}',
+            );
             final fresh = await key.onExpired!();
             if (fresh != null) {
               current = fresh;

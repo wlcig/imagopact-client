@@ -334,7 +334,10 @@ class _DiscoveryPageState extends ConsumerState<DiscoveryPage> {
         _info = info;
         _liveFingerprint =
             verdict?.fingerprint ?? _liveFingerprint ?? debugFingerprintOverride;
-        // 已有 pin 且握手一致：无需再让用户核对一遍。
+        // 已有 pin 且握手一致：视为已核对，但**不自动跳阶段**——
+        // 仍停在这一屏展示实例名与指纹，让用户看清连的是哪台机器。
+        // 注意：确认标记不能再用来禁用按钮（见下方按钮的 onPressed），
+        // 否则「已确认」就成了死路：标签说已确认、按钮却点不动。
         _fingerprintConfirmed =
             storedPin.isNotEmpty && verdict?.level == TrustLevel.pinned;
         if (!info.isSupported) {
@@ -949,6 +952,16 @@ class _DiscoveryPageState extends ConsumerState<DiscoveryPage> {
                       const SizedBox(height: 12),
                       _errorBox(_error!),
                     ],
+                    if (_fingerprintConfirmed) ...[
+                      const SizedBox(height: 12),
+                      const Text(
+                        '已与本地保存的指纹一致，无需重新核对，直接继续即可。',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: AppColors.textSecondary,
+                        ),
+                      ),
+                    ],
                     const SizedBox(height: 20),
                     Row(
                       children: [
@@ -962,13 +975,14 @@ class _DiscoveryPageState extends ConsumerState<DiscoveryPage> {
                         ),
                         const Spacer(),
                         FilledButton.icon(
-                          onPressed: (_liveFingerprint == null ||
-                                  _fingerprintConfirmed)
-                              ? null
-                              : _confirmFingerprint,
+                          // 只有「没拿到指纹」才禁用。已确认也必须可点——
+                          // 上一版把 _fingerprintConfirmed 也塞进这个条件，
+                          // 导致复登时按钮显示「指纹已确认」却永远是禁用态。
+                          onPressed:
+                              _liveFingerprint == null ? null : _confirmFingerprint,
                           icon: const Icon(LucideIcons.check, size: 18),
                           label: Text(
-                            _fingerprintConfirmed ? '指纹已确认' : '指纹一致，继续',
+                            _fingerprintConfirmed ? '继续' : '指纹一致，继续',
                           ),
                           style: FilledButton.styleFrom(
                             minimumSize: const Size(48, 48),

@@ -49,6 +49,10 @@ app.*.map.json
 
 # ---- Project specific ----
 
+# 本地临时数据（含登录 Token）与构建产物，不入库
+/.optmp/
+/_build/
+
 # 本地参考素材：含后端演示页与硬编码凭据，仅保留在本地
 /reference/
 

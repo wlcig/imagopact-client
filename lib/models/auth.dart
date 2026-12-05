@@ -127,6 +127,35 @@ class DeviceInfo {
   );
 }
 
+/// `POST /api/auth/renew` 响应（v1.74.17 滑动续期）。
+///
+/// 与 [LoginResult] 的关键差别：**Token 字符串不变**，服务端只把
+/// `expires_at` 往前推（默认 `now + 30 天`），旧凭据不撤销。所以这里
+/// 没有 `token` 字段——调用方拿到后只需回写到期时间，不碰本地令牌。
+class RenewResult {
+  const RenewResult({
+    this.deviceId = '',
+    this.tokenHint = '',
+    this.expiresAt,
+  });
+
+  final String deviceId;
+
+  /// 服务端回显的提示值（`…` + 末 4 位）。**不要**用它覆盖本地
+  /// `tokenHint`：登录响应与本接口的前缀规范不一致，覆盖会让设置页
+  /// 显示成两个省略号；令牌本身没变，旧 hint 仍然准确。
+  final String tokenHint;
+
+  /// 新的到期时间（RFC3339）；null 表示服务端未下发（此时不写回本地）。
+  final DateTime? expiresAt;
+
+  factory RenewResult.fromJson(Map<String, dynamic> json) => RenewResult(
+    deviceId: (json['device_id'] as String?) ?? '',
+    tokenHint: (json['token_hint'] as String?) ?? '',
+    expiresAt: _parseTime(json['expires_at']),
+  );
+}
+
 /// 宽松解析 RFC3339：服务端带时区（`+08:00`），`DateTime.parse` 原生支持；
 /// 解析失败返回 null 而不是把异常抛到 UI 层。
 DateTime? _parseTime(Object? raw) {

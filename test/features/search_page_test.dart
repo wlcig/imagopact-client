@@ -10,7 +10,7 @@ import 'package:http/testing.dart';
 import 'package:imagopact/core/api_client.dart';
 import 'package:imagopact/core/providers.dart';
 import 'package:imagopact/core/theme.dart';
-import 'package:imagopact/features/detail/image_detail_page.dart';
+import 'package:imagopact/features/search/folder_images_page.dart';
 import 'package:imagopact/features/search/search_page.dart';
 import 'package:imagopact/widgets/grid_thumb.dart';
 import 'package:imagopact/widgets/signed_media_image.dart';
@@ -97,6 +97,21 @@ void main() {
                 'page': page,
                 'page_size': 48,
                 'total_pages': pathEmpty ? 1 : 2,
+              },
+            });
+          case '/api/search/folder':
+            // v1.74.18：目录下钻，回该目录下的图片 id（默认含子目录）。
+            return _json({
+              'data': {
+                'ids': [501, 502],
+                'cursor': null,
+                'total': 2,
+                'path': request.url.queryParameters['path'] ?? '',
+                'recursive':
+                    request.url.queryParameters['recursive'] != 'false',
+                'page': 1,
+                'page_size': 60,
+                'total_pages': 1,
               },
             });
           case '/api/search/semantic':
@@ -412,7 +427,7 @@ void main() {
     expect(find.widgetWithText(FilledButton, '改看图片'), findsOneWidget);
   });
 
-  testWidgets('文件夹卡片三段命中区：封面看详情 / 中间复制目录名 / 右侧复制完整路径', (tester) async {
+  testWidgets('文件夹卡片三段命中区：封面进目录 / 中间复制目录名 / 右侧复制完整路径', (tester) async {
     final copied = <String>[];
     tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
       SystemChannels.platform,
@@ -446,11 +461,17 @@ void main() {
     await tester.pump();
     expect(copied.last, '/photos/夏夏子/大山');
 
-    // 左：封面 → 打开这张封面图的大图详情，不碰剪贴板。
+    // 左：封面 → 打开该目录的图片网格（v1.74.18 `/api/search/folder`），
+    // 不碰剪贴板。以前这里进的是封面单图详情，无法浏览整个目录。
     await tester.tap(find.byType(GridThumb).first);
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 400));
-    expect(find.byType(ImageDetailPage), findsOneWidget);
+    await tester.pump();
+    expect(find.byType(FolderImagesPage), findsOneWidget);
+    final folderCall = calls.singleWhere(
+      (request) => request.url.path == '/api/search/folder',
+    );
+    expect(folderCall.url.queryParameters['path'], '/photos/夏夏子/大山');
     expect(copied.length, 2, reason: '点封面不该顺手复制任何东西');
   });
 
